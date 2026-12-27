@@ -1,6 +1,6 @@
 # pychat 通信协议说明
 
-版本：pychat v1.0.0
+版本：pychat v2.0.0
 
 ---
 
@@ -13,7 +13,8 @@
 | 发现服务端口 | `9998`（UDP 广播） |
 | 地址族 | IPv4 / IPv6 / 双栈，服务器端可切换 |
 | 分帧方式 | 4 字节大端长度前缀（`struct.pack('>I', len)`）+ UTF-8 JSON 负载 |
-| 单包上限 | 500 MB（`MAX_BODY_SIZE`） |
+| 单包上限 | 16 MB（`MAX_BODY_SIZE`，v2 收紧；大文件必须分块传输） |
+| 接收时限 | 按最低 64 KB/s 估算并限制在 120 秒内，慢速连接不会长期占用内存 |
 
 ### 分帧示例
 
@@ -85,13 +86,14 @@ DISCOVER_CHAT_SERVER:v1
 { "type": "error", "reason": "用户名 \"alice\" 已在其他设备登录，请更换用户名" }
 ```
 
-失败原因包括：用户名重复、用户名非法、用户名超长、命中黑名单、隐藏模式、硬件指纹被封禁、连接数已满。
+失败原因包括：用户名重复、用户名非法、用户名超长、使用保留用户名、命中黑名单、隐藏模式、硬件指纹被封禁、连接数已满。
 
 ### 3.4 用户名规则
 
 - 长度 1–30 字符
 - 不允许包含 `\n` `\r` `\t` `|` `/` `\` `:` `(` `)`
 - 不允许包含控制字符（`ord(c) < 32` 或 `== 127`）
+- 不允许使用服务器保留名 `管理员`
 - 同名用户同时只能有一个连接
 
 ---
@@ -114,8 +116,10 @@ DISCOVER_CHAT_SERVER:v1
 | `download_shared_file` | `filename` | 请求下载共享文件 |
 | `upload_shared_file_start` | `filename`, `total_size` | 开始分块上传 |
 | `upload_shared_file_chunk` | `filename`, `index`, `data` | 上传分片（base64） |
-| `upload_shared_file_end` | `filename`, `total_size`, `sha256` | 上传结束 |
-| `upload_shared_file` | `filename`, `data`, `size` | 旧版整包上传（兼容保留） |
+| `upload_shared_file_end` | `filename`, `total_size`, `sha256`, `abort?` | 上传结束；`abort: true` 表示主动取消 |
+| `upload_shared_file` | `filename`, `data`, `size` | 旧版整包上传（兼容保留，受 16MB 单包限制） |
+
+> v2 起 `file_request` 会由服务端校验文件名、大小、`transfer_id` 与接收方；缺少字段只返回 `error`，不会断开连接。`file_response/file_chunk/file_end/file_error` 转发时，`from` 字段由服务端连接身份覆盖，客户端无法伪造发送者。
 
 ### 4.2 服务器 → 客户端
 
@@ -123,19 +127,20 @@ DISCOVER_CHAT_SERVER:v1
 |---|---|---|
 | `login_success` | `device_id`, `server_hidden` | 登录成功 |
 | `heartbeat_ack` | — | 心跳应答 |
-| `public_message` | `from`, `content`, `is_admin` | 群聊消息 |
-| `system_message` | `content`, `is_broadcast`, `user_list?` | 系统消息，`user_list` 存在时需刷新用户列表 |
-| `private_message` | `from`, `content` | 私聊消息 |
-| `message_history` | `messages[]` | 历史消息（最近 100 条） |
+| `public_message` | `from`, `content`, `is_admin`, `time` | 群聊消息，`time` 为服务端时间戳 |
+| `system_message` | `content`, `is_broadcast`, `time`, `user_list?` | 系统消息，`user_list` 存在时需刷新用户列表 |
+| `private_message` | `from`, `content`, `time` | 私聊消息 |
+| `message_history` | `messages[]` | 历史消息（最近 100 条，条目含 `time`） |
 | `kicked` | `reason` | 被踢出 |
-| `muted` | `duration`, `reason` | 被禁言 |
+| `muted` | `duration`, `permanent`, `reason` | 被禁言；`permanent` 为 true 时持续到管理员解除 |
 | `unmuted` | `reason` | 被解除禁言 |
 | `error` | `reason` | 通用错误 |
 | `shared_file_list` | `files[]` | 共享文件列表（`{name, size}`） |
 | `shared_file_start` | `filename`, `total_size`, `total_chunks`, `sha256` | 开始下载共享文件 |
 | `shared_file_chunk` | `filename`, `index`, `data` | 下载分片 |
 | `shared_file_end` | `filename`, `total_size`, `total_chunks`, `sha256` | 下载结束 |
-| `upload_accepted` | `filename` | 服务端已接受上传 |
+| `upload_accepted` | `filename` | 服务端已接受上传，可开始发送分块 |
+| `shared_file_saved` | `filename`, `size`, `sha256` | v2 新增：上传落盘成功回执 |
 | `shared_file_data` | `filename`, `data`, `size` | 旧版整包下载（兼容保留） |
 
 ---
@@ -169,10 +174,13 @@ DISCOVER_CHAT_SERVER:v1
 
 - **分块大小**：256 KB（`FILE_CHUNK_SIZE`，两侧必须一致）
 - **单文件上限**：512 MB（`MAX_SHARED_FILE_SIZE`）
-- **分块序号必须严格递增**，乱序会被接收端判定为损坏并中止
+- **分块序号必须从 0 严格连续递增**，乱序会被拒绝并中止上传
+- **即时总量控制**：每写一个分块前都检查 `已收 + 本块 ≤ total_size`，超过立即中止并清理 `.part`
 - **大小校验**：实际字节数必须等于声明值
-- **哈希校验**：SHA-256 必须匹配，否则删除文件并报错
-- **临时文件**：上传期间写入 `.upload_<用户>_<时间戳>.part`，成功后才改名；断开时自动清理
+- **哈希校验**：v2 强制要求 64 位十六进制 SHA-256，缺失或不匹配都会拒绝落盘
+- **临时文件**：上传期间写入 `.upload_<用户>_<时间戳>_<随机串>.part`，成功后才 `os.replace` 原子改名；断开时自动清理
+- **并发下载去重**：同一用户对同一文件的重复下载请求会被拒绝，客户端也禁用同名重复下载
+- **上传确认**：v2 客户端先等待 `upload_accepted` 再发送分块，失败/拒绝会明确提示
 
 ---
 
@@ -207,7 +215,7 @@ DISCOVER_CHAT_SERVER:v1
 | 服务端检测周期 | 10 秒 |
 | 客户端重连策略 | 指数退避 `2 × 2^(n-1)` 秒，上限 60 秒，最多 10 次 |
 
-重连期间客户端不弹出错误对话框，只在聊天区提示。
+v2 的客户端为每个连接分配递增代际号，读线程与心跳线程只在自己那一代连接上工作；重连不会累积旧线程，也不会因旧线程退出而误判新连接断开。重连期间不弹出错误对话框，只在聊天区与状态灯提示；达到 10 次上限后可点击标题栏“重连”立即重试，或点击“断开”返回登录页。
 
 ---
 
@@ -229,7 +237,9 @@ DISCOVER_CHAT_SERVER:v1
 |---|---|---|
 | `PORT` | 9999 | 两侧 |
 | `DISCOVERY_PORT` | 9998 | 两侧 |
-| `MAX_BODY_SIZE` | 500 MB | 两侧 |
+| `MAX_BODY_SIZE` | 16 MB | 两侧 |
+| `MAX_RECV_SECONDS` | 120 秒 | 两侧 |
+| `SOCKET_MAX_TIMEOUTS` / `MAX_RECV_TIMEOUT_COUNT` | 3 | 服务器 / 客户端 |
 | `FILE_CHUNK_SIZE` | 256 KB | 两侧 |
 | `MAX_SHARED_FILE_SIZE` | 512 MB | 两侧 |
 | `MAX_MESSAGE_LENGTH` | 5000 | 两侧 |

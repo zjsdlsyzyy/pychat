@@ -16,8 +16,12 @@ import hashlib
 import uuid
 import platform
 import re
+import ipaddress
+
+from ui_theme import COLORS, apply_theme, button
 
 
+APP_VERSION = "2.0.0"
 PORT = 9999
 DISCOVERY_PORT = 9998
 HEARTBEAT_TIMEOUT = 30
@@ -27,7 +31,7 @@ MAX_SHARED_FILES = 20
 BLACKLIST_FILE = 'blacklist.txt'
 MUTE_LIST_FILE = 'mute_list.txt'
 DEVICE_BLACKLIST_FILE = 'device_blacklist.txt'
-MAX_BODY_SIZE = 500 * 1024 * 1024
+MAX_BODY_SIZE = 16 * 1024 * 1024   # 单个协议包上限；大文件必须走 256KB 分块
 MAX_SHARED_FILE_SIZE = 512 * 1024 * 1024  # 单个共享文件上限
 FILE_CHUNK_SIZE = 256 * 1024              # 共享文件分块大小（原始字节）
 QUEUE_BATCH_SIZE = 30
@@ -39,12 +43,33 @@ MAX_CONNECTIONS = 100            # 最大并发客户端数
 MAX_PRIVATE_LOG_BYTES = 5 * 1024 * 1024  # 私聊日志超过该大小即轮转
 HISTORY_SEND_COUNT = 100         # 新用户上线时推送的历史条数
 SOCKET_RECV_TIMEOUT = 10.0       # 单次 recv 超时
-SOCKET_MAX_TIMEOUTS = 20         # 连续超时次数上限后判定连接失效
+SOCKET_MAX_TIMEOUTS = 3          # 连续超时次数上限后判定连接失效
+MAX_RECV_SECONDS = 120.0         # 单个协议包的最长接收时间（防止慢速连接长期占用资源）
 LOGIN_TIMEOUT = 15.0             # 登录握手超时
 ADMIN_NAME = "管理员"
 MAX_MESSAGE_HISTORY = 1000
 SERVER_HIDDEN_FILE = 'server_hidden.txt'
 HARDWARE_BLACKLIST_FILE = 'hardware_blacklist.txt'  # 硬件黑名单
+
+
+def _normalize_ip(value: str) -> str:
+    """统一 IP 的文本形式，避免 IPv6 压缩写法不同而绕过黑名单。"""
+    value = str(value or "").strip()
+    try:
+        address = ipaddress.ip_address(value)
+        if address.version == 6 and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        return address.compressed
+    except ValueError:
+        return value
+
+
+def _mute_remaining_text(unmute_time: float) -> str:
+    if unmute_time == float('inf'):
+        return "永久"
+    remaining = max(0, int((unmute_time - time.time()) // 60))
+    return f"剩余 {remaining} 分钟"
+
 
 # ============================================================================
 # 黑名单管理标签页
@@ -313,20 +338,14 @@ class IPBlacklistTab(BlacklistTab):
             return sorted(self.server.blacklist)
 
     def validate(self, value: str):
-        # 允许 IPv4 / IPv6，做一次基本合法性检查
         try:
-            socket.inet_pton(socket.AF_INET, value)
+            ipaddress.ip_address(value.strip())
             return True, ""
-        except OSError:
-            pass
-        try:
-            socket.inet_pton(socket.AF_INET6, value)
-            return True, ""
-        except OSError:
+        except ValueError:
             return False, "IP地址格式错误"
 
     def add(self, value: str, reason: str) -> bool:
-        return self.server._add_to_blacklist(ip=value)
+        return self.server._add_to_blacklist(ip=_normalize_ip(value))
 
     def remove(self, value: str) -> bool:
         return self.server._remove_from_blacklist(ip=value)
@@ -340,7 +359,7 @@ class IPBlacklistTab(BlacklistTab):
         return info.get('ip', '')
 
     def matches_client(self, info: dict, value: str) -> bool:
-        return info.get('ip') == value
+        return _normalize_ip(info.get('ip', '')) == _normalize_ip(value)
 
 
 class MACBlacklistTab(BlacklistTab):
@@ -505,9 +524,10 @@ class HardwareBlacklistTab(BlacklistTab):
 class Server:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("服务器管理 - 聊天室")
-        self.root.geometry("1000x750")
-        self.root.minsize(800, 600)
+        self.root.title(f"pychat v{APP_VERSION} · 服务器管理")
+        self.root.geometry("1180x800")
+        self.root.minsize(980, 680)
+        apply_theme(self.root)
 
         # 设置应用图标
         self._set_app_icon()
@@ -549,6 +569,9 @@ class Server:
         # 分块上传会话：username -> {fp, fname, received, total, path}
         self.uploads: dict = {}
         self.uploads_lock = threading.RLock()
+        # 同一用户对同一文件只允许一个下载任务，避免分块交错写入。
+        self.active_downloads: set = set()
+        self.active_downloads_lock = threading.Lock()
 
         self.ip_mode = tk.StringVar(value="dual")
         self.server_hidden = tk.BooleanVar(value=False)
@@ -668,6 +691,15 @@ class Server:
 
     def _setup_ui(self) -> None:
         """设置完整的用户界面"""
+        header = tk.Frame(self.root, bg=COLORS['surface'])
+        header.pack(fill='x', padx=12, pady=(12, 4))
+        tk.Label(header, text="pychat", bg=COLORS['surface'], fg=COLORS['primary'],
+                 font=("Microsoft YaHei", 20, "bold")).pack(side='left', padx=(12, 4), pady=10)
+        tk.Label(header, text=f"v{APP_VERSION}  局域网聊天服务器", bg=COLORS['surface'],
+                 fg=COLORS['muted'], font=("Microsoft YaHei", 11)).pack(side='left', pady=10)
+        tk.Label(header, text=f"TCP {PORT}  ·  UDP {DISCOVERY_PORT}", bg=COLORS['surface'],
+                 fg=COLORS['muted'], font=("Microsoft YaHei", 9)).pack(side='right', padx=12)
+
         # 主框架
         self.main_frame = tk.Frame(self.root)
         self.main_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
@@ -780,9 +812,15 @@ class Server:
             relief='flat', wrap=tk.WORD
         )
         self.addr_text.pack(fill='x', padx=5, pady=2)
+        addr_buttons = tk.Frame(addr_frame)
+        addr_buttons.pack(fill='x', padx=4, pady=(2, 5))
+        button(addr_buttons, "复制地址", self._copy_server_address,
+               kind="Primary").pack(side='left', padx=2)
+        button(addr_buttons, "刷新地址", self._update_addr_display).pack(side='left', padx=2)
 
         # 4. 在线用户列表
-        user_frame = tk.LabelFrame(self.right_frame, text="👥 在线用户", font=("Microsoft YaHei", 9))
+        user_frame = tk.LabelFrame(self.right_frame, text="👥 在线用户 (0)", font=("Microsoft YaHei", 9))
+        self.user_frame = user_frame
         user_frame.grid(row=3, column=0, sticky='nsew', pady=(0, 5))
         user_frame.grid_rowconfigure(0, weight=1)
         user_frame.grid_columnconfigure(0, weight=1)
@@ -814,31 +852,19 @@ class Server:
         btn_frame.grid_columnconfigure(1, weight=1)
         btn_frame.grid_columnconfigure(2, weight=1)
 
-        tk.Button(
-            btn_frame, text="踢出", command=self._kick_user,
-            font=("Microsoft YaHei", 9), bg="#f44336", fg="white"
-        ).grid(row=0, column=0, sticky='ew', padx=1)
-        tk.Button(
-            btn_frame, text="禁言", command=self._mute_user_dialog,
-            font=("Microsoft YaHei", 9), bg="#FF9800", fg="white"
-        ).grid(row=0, column=1, sticky='ew', padx=1)
-        tk.Button(
-            btn_frame, text="解禁", command=self._unmute_user_dialog,
-            font=("Microsoft YaHei", 9), bg="#4CAF50", fg="white"
-        ).grid(row=0, column=2, sticky='ew', padx=1)
+        button(btn_frame, "踢出", self._kick_user, kind="Danger").grid(
+            row=0, column=0, sticky='ew', padx=2, pady=2)
+        button(btn_frame, "禁言", self._mute_user_dialog, kind="Warning").grid(
+            row=0, column=1, sticky='ew', padx=2, pady=2)
+        button(btn_frame, "解禁", self._unmute_user_dialog, kind="Success").grid(
+            row=0, column=2, sticky='ew', padx=2, pady=2)
 
-        tk.Button(
-            btn_frame, text="📢 广播", command=self._broadcast_msg,
-            font=("Microsoft YaHei", 9), bg="#FF5722", fg="white"
-        ).grid(row=1, column=0, sticky='ew', padx=1, pady=(2, 0))
-        tk.Button(
-            btn_frame, text="🗑️ 清空记录", command=self._clear_chat_history,
-            font=("Microsoft YaHei", 9), bg="#E91E63", fg="white"
-        ).grid(row=1, column=1, sticky='ew', padx=1, pady=(2, 0))
-        tk.Button(
-            btn_frame, text="🔄 刷新", command=self._update_user_list_gui,
-            font=("Microsoft YaHei", 9)
-        ).grid(row=1, column=2, sticky='ew', padx=1, pady=(2, 0))
+        button(btn_frame, "📢 广播", self._broadcast_msg).grid(
+            row=1, column=0, sticky='ew', padx=2, pady=2)
+        button(btn_frame, "🗑️ 清空记录", self._clear_chat_history).grid(
+            row=1, column=1, sticky='ew', padx=2, pady=2)
+        button(btn_frame, "🔄 刷新", self._update_user_list_gui).grid(
+            row=1, column=2, sticky='ew', padx=2, pady=2)
 
         # 7. 功能按钮
         func_frame = tk.Frame(self.right_frame)
@@ -847,18 +873,12 @@ class Server:
         func_frame.grid_columnconfigure(1, weight=1)
         func_frame.grid_columnconfigure(2, weight=1)
 
-        tk.Button(
-            func_frame, text="📁 共享文件", command=self._manage_shared_files,
-            font=("Microsoft YaHei", 9), bg="#4CAF50", fg="white"
-        ).grid(row=0, column=0, sticky='ew', padx=1)
-        tk.Button(
-            func_frame, text="📝 私聊记录", command=self._view_private_logs,
-            font=("Microsoft YaHei", 9), bg="#2196F3", fg="white"
-        ).grid(row=0, column=1, sticky='ew', padx=1)
-        tk.Button(
-            func_frame, text="🚫 黑名单", command=self._manage_blacklist,
-            font=("Microsoft YaHei", 9), bg="#9C27B0", fg="white"
-        ).grid(row=0, column=2, sticky='ew', padx=1)
+        button(func_frame, "📁 共享文件", self._manage_shared_files, kind="Success").grid(
+            row=0, column=0, sticky='ew', padx=2, pady=2)
+        button(func_frame, "📝 私聊记录", self._view_private_logs, kind="Primary").grid(
+            row=0, column=1, sticky='ew', padx=2, pady=2)
+        button(func_frame, "🚫 黑名单", self._manage_blacklist, kind="Purple").grid(
+            row=0, column=2, sticky='ew', padx=2, pady=2)
 
     def _update_muted_list_display(self) -> None:
         """更新禁言列表显示"""
@@ -882,11 +902,12 @@ class Server:
                     self.muted_users_listbox.insert(tk.END, "（暂无禁言用户）")
                 else:
                     for username, unmute_time in sorted(self.muted_users.items()):
-                        remaining = max(0, int((unmute_time - time.time()) // 60))
-                        if remaining > 0:
-                            self.muted_users_listbox.insert(tk.END, f"{username} ({remaining}分钟)")
+                        if unmute_time == float('inf'):
+                            self.muted_users_listbox.insert(tk.END, f"{username} (永久)")
                         else:
-                            self.muted_users_listbox.insert(tk.END, f"{username} (即将解除)")
+                            remaining = max(0, int((unmute_time - time.time()) // 60))
+                            suffix = f"{remaining}分钟" if remaining > 0 else "即将解除"
+                            self.muted_users_listbox.insert(tk.END, f"{username} ({suffix})")
         except Exception as e:
             self._log(f"更新禁言列表失败: {e}")
 
@@ -1008,7 +1029,7 @@ class Server:
                     with open(BLACKLIST_FILE, 'r', encoding='utf-8') as f:
                         self.blacklist.clear()
                         for line in f:
-                            ip = line.strip()
+                            ip = _normalize_ip(line)
                             if ip:
                                 self.blacklist.add(ip)
                 if self.blacklist:
@@ -1138,6 +1159,7 @@ class Server:
 
     def _is_blacklisted(self, ip: str, device_id: str = "", mac: str = "") -> tuple:
         """检查IP、设备或MAC是否在黑名单中"""
+        ip = _normalize_ip(ip)
         with self.blacklist_lock:
             if ip in self.blacklist:
                 return True, "IP黑名单"
@@ -1150,6 +1172,7 @@ class Server:
     def _add_to_blacklist(self, ip: str = "", device_id: str = "", mac: str = "", reason: str = "") -> bool:
         """添加到黑名单（支持IP、设备ID、MAC）"""
         added = False
+        ip = _normalize_ip(ip) if ip else ""
         with self.blacklist_lock:
             if ip and ip not in self.blacklist:
                 self.blacklist.add(ip)
@@ -1206,12 +1229,14 @@ class Server:
         return False, 0.0
 
     def _mute_user(self, username: str, duration_minutes: int) -> None:
-        """禁言用户"""
-        unmute_time = time.time() + duration_minutes * 60
+        """禁言用户；0 分钟表示永久禁言，直到管理员手动解除。"""
+        permanent = duration_minutes <= 0
+        unmute_time = float('inf') if permanent else time.time() + duration_minutes * 60
         with self.mute_lock:
             self.muted_users[username] = unmute_time
         self._save_mute_list()
-        self._log(f"用户 {username} 被禁言 {duration_minutes} 分钟")
+        action = "永久禁言" if permanent else f"禁言 {duration_minutes} 分钟"
+        self._log(f"用户 {username} 被{action}")
         try:
             self.root.after(0, self._update_muted_list_display)
         except Exception:
@@ -1223,7 +1248,8 @@ class Server:
                     self._send_msg(self.clients[username]['sock'], {
                         'type': 'muted',
                         'duration': duration_minutes,
-                        'reason': f'您已被管理员禁言 {duration_minutes} 分钟'
+                        'permanent': permanent,
+                        'reason': '您已被管理员永久禁言' if permanent else f'您已被管理员禁言 {duration_minutes} 分钟'
                     })
                 except OSError:
                     pass
@@ -1371,6 +1397,19 @@ class Server:
         self.addr_text.delete(1.0, tk.END)
         self.addr_text.insert(tk.END, '\n'.join(lines))
         self.addr_text.config(state='disabled')
+        self._addr_lines = lines
+
+    def _copy_server_address(self) -> None:
+        """复制可直接发给客户端的服务器地址。"""
+        lines = getattr(self, '_addr_lines', [])
+        addresses = [line.split(':', 1)[1].strip() for line in lines
+                     if line.startswith('IPv4:') or line.startswith('IPv6:')]
+        if not addresses:
+            messagebox.showinfo("提示", "当前没有可复制的服务器地址")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append('\n'.join(addresses))
+        self._log(f"已复制服务器地址: {'、'.join(addresses)}")
 
     def _send_msg(self, sock: socket.socket, msg_dict: dict) -> bool:
         """发送消息（线程安全：同一 socket 串行发送）"""
@@ -1403,7 +1442,8 @@ class Server:
             return b''
         buf = bytearray()
         timeout_count = 0
-        deadline = time.monotonic() + n / 1024 + SOCKET_RECV_TIMEOUT
+        # 按最低 64KB/s 估算传输时间，同时设置 120s 硬上限，避免慢速连接长期占用内存。
+        deadline = time.monotonic() + min(n / (64 * 1024), MAX_RECV_SECONDS) + SOCKET_RECV_TIMEOUT
         while len(buf) < n:
             if time.monotonic() > deadline:
                 return None
@@ -1478,6 +1518,7 @@ class Server:
 
         if client_ip.startswith('::ffff:'):
             client_ip = client_ip[7:]
+        client_ip = _normalize_ip(client_ip)
 
         # 获取客户端MAC地址
         client_mac = self._get_client_mac(client_ip)
@@ -1534,6 +1575,13 @@ class Server:
                 self._send_msg(client_sock, {'type': 'error', 'reason': '用户名不能为空'})
                 client_sock.close()
                 return
+            if tmp_username == ADMIN_NAME:
+                self._send_msg(client_sock, {
+                    'type': 'error',
+                    'reason': f'"{ADMIN_NAME}" 是服务器保留用户名，请更换用户名'
+                })
+                client_sock.close()
+                return
             if len(tmp_username) > MAX_USERNAME_LENGTH:
                 self._send_msg(client_sock,
                                {'type': 'error', 'reason': f'用户名长度不能超过{MAX_USERNAME_LENGTH}个字符'})
@@ -1556,10 +1604,9 @@ class Server:
                     # 额外检查：该用户是否真的还连接着
                     existing_sock = self.clients[tmp_username].get('sock')
                     if existing_sock:
-                        try:
-                            # 尝试发送一个ping检查连接是否存活
-                            self._send_msg(existing_sock, {'type': 'ping'})
-                            # 如果发送成功，说明用户真的在线
+                        # _send_msg 通过返回值报告失败，不会抛出网络异常。
+                        alive = self._send_msg(existing_sock, {'type': 'ping'})
+                        if alive:
                             self._log(f"❌ 重复用户名拒绝连接: {tmp_username} (IP:{client_ip}) - 该用户名已在线")
                             self._send_msg(client_sock, {
                                 'type': 'error',
@@ -1567,15 +1614,14 @@ class Server:
                             })
                             client_sock.close()
                             return
-                        except:
-                            # 发送失败，说明连接已断开，清理该条目
-                            self._log(f"⚠️ 清理僵尸连接: {tmp_username}")
-                            try:
-                                existing_sock.close()
-                            except:
-                                pass
-                            del self.clients[tmp_username]
-                            # 继续执行，允许新用户登录
+                        # 旧 socket 已失效，清掉记录并允许同名用户重新登录。
+                        self._log(f"⚠️ 清理僵尸连接: {tmp_username}")
+                        try:
+                            existing_sock.close()
+                        except OSError:
+                            pass
+                        self.clients.pop(tmp_username, None)
+                        self._sock_locks.pop(id(existing_sock), None)
 
             # ===== 检查黑名单（IP、设备、MAC） =====
             is_blacklisted, reason = self._is_blacklisted(client_ip, client_device_id, client_mac)
@@ -1627,11 +1673,14 @@ class Server:
             # ===== 检查禁言状态 =====
             is_muted, unmute_time = self._is_muted(username)
             if is_muted:
-                remaining = max(0, int((unmute_time - time.time()) // 60))
+                remaining_text = _mute_remaining_text(unmute_time)
+                remaining = 0 if unmute_time == float('inf') else max(
+                    0, int((unmute_time - time.time()) // 60))
                 self._send_msg(client_sock, {
                     'type': 'muted',
                     'duration': remaining,
-                    'reason': f'您当前处于禁言状态，剩余 {remaining} 分钟'
+                    'permanent': unmute_time == float('inf'),
+                    'reason': f'您当前处于禁言状态（{remaining_text}）'
                 })
 
             # ===== 发送消息历史 =====
@@ -1644,7 +1693,14 @@ class Server:
                 with self.clients_lock:
                     if username in self.clients:
                         self.clients[username]['last_heartbeat'] = time.time()
-                self._process_message(username, msg)
+                try:
+                    self._process_message(username, msg)
+                except Exception as e:
+                    # 单条畸形报文只反馈错误，不再让整条连接被意外断开。
+                    self._log(f"处理用户 {username} 的 {msg.get('type', '未知')} 报文失败: {e}")
+                    self._send_msg(client_sock, {
+                        'type': 'error', 'reason': '报文格式不完整或包含无效参数，已被服务器忽略'
+                    })
 
         except Exception as e:
             if username:
@@ -1705,10 +1761,9 @@ class Server:
                 with self.clients_lock:
                     sock = self.clients[sender]['sock'] if sender in self.clients else None
                 if sock:
-                    remaining = max(0, int((unmute_time - time.time()) // 60))
                     self._send_msg(sock, {
                         'type': 'error',
-                        'reason': f'您当前处于禁言状态，剩余 {remaining} 分钟'
+                        'reason': f'您当前处于禁言状态（{_mute_remaining_text(unmute_time)}）'
                     })
                 return
 
@@ -1724,8 +1779,11 @@ class Server:
                         'reason': f'消息过长（{len(content)} 字符），已限制为 {MAX_MESSAGE_LENGTH} 字符'
                     })
                 return
+            if not content.strip():
+                return
             # 管理员身份由服务端判定，禁止客户端伪造
             is_admin = (sender == ADMIN_NAME)
+            sent_time = time.time()
 
             with self.message_history_lock:
                 self.message_history.append({
@@ -1733,11 +1791,11 @@ class Server:
                     'from': sender,
                     'content': content,
                     'is_admin': is_admin,
-                    'time': time.time()
+                    'time': sent_time
                 })
 
             self._log_message('public', f"[群聊] {sender}: {content}")
-            self._broadcast_public(sender, content, is_admin=is_admin)
+            self._broadcast_public(sender, content, is_admin=is_admin, sent_time=sent_time)
 
         elif mtype == 'private_message':
             is_muted, unmute_time = self._is_muted(sender)
@@ -1745,10 +1803,9 @@ class Server:
                 with self.clients_lock:
                     sock = self.clients[sender]['sock'] if sender in self.clients else None
                 if sock:
-                    remaining = max(0, int((unmute_time - time.time()) // 60))
                     self._send_msg(sock, {
                         'type': 'error',
-                        'reason': f'您当前处于禁言状态，剩余 {remaining} 分钟'
+                        'reason': f'您当前处于禁言状态（{_mute_remaining_text(unmute_time)}）'
                     })
                 return
 
@@ -1781,7 +1838,8 @@ class Server:
 
             if target_sock:
                 self._send_msg(target_sock, {
-                    'type': 'private_message', 'from': sender, 'content': content
+                    'type': 'private_message', 'from': sender, 'content': content,
+                    'time': time.time()
                 })
             else:
                 self._log(f"私聊失败：{sender} -> {target}（目标不在线）")
@@ -1798,23 +1856,37 @@ class Server:
 
         elif mtype == 'file_request':
             target = msg.get('to')
-            with self.clients_lock:
-                target_sock = self.clients[target]['sock'] if target in self.clients else None
+            filename = self._safe_filename(msg.get('filename', ''))
+            transfer_id = msg.get('transfer_id', '')
+            try:
+                size = int(msg.get('size', 0))
+            except (TypeError, ValueError):
+                size = 0
+            valid = (isinstance(target, str) and target and target != sender and filename
+                     and isinstance(transfer_id, str) and 0 < len(transfer_id) <= 160
+                     and 0 < size <= MAX_SHARED_FILE_SIZE)
+            target_sock = self._get_client_sock(target) if valid else None
             if target_sock:
                 self._send_msg(target_sock, {
                     'type': 'file_request', 'from': sender,
-                    'filename': msg['filename'], 'size': msg['size'],
-                    'transfer_id': msg['transfer_id']
+                    'filename': filename, 'size': size, 'transfer_id': transfer_id
                 })
+            else:
+                sock = self._get_client_sock(sender)
+                if sock:
+                    self._send_msg(sock, {'type': 'error', 'reason': '文件请求参数无效或接收方不在线'})
 
         elif mtype in ('file_response', 'file_chunk', 'file_end', 'file_error'):
             target = msg.get('to')
-            if not isinstance(target, str) or not target:
+            transfer_id = msg.get('transfer_id', '')
+            if (not isinstance(target, str) or not target or not isinstance(transfer_id, str)
+                    or not transfer_id):
                 return
-            with self.clients_lock:
-                target_sock = self.clients[target]['sock'] if target in self.clients else None
+            target_sock = self._get_client_sock(target)
             if target_sock:
-                self._send_msg(target_sock, msg)
+                forwarded = dict(msg)
+                forwarded['from'] = sender  # 发送者身份只能由服务端连接决定
+                self._send_msg(target_sock, forwarded)
 
         elif mtype == 'shared_file_list':
             self._send_shared_file_list(sender)
@@ -1823,8 +1895,8 @@ class Server:
             fname = msg.get('filename', '')
             if not isinstance(fname, str):
                 return
-            # 每个下载请求一个线程池任务，而非无限创建裸线程
-            self._file_workers.submit(self._send_shared_file, sender, fname)
+            # 每个下载请求一个线程池任务；同一用户的同名文件下载会被去重。
+            self._start_shared_download(sender, fname)
 
         elif mtype == 'upload_shared_file_start':
             self._upload_start(sender, msg)
@@ -1877,6 +1949,30 @@ class Server:
         with self.clients_lock:
             info = self.clients.get(username)
             return info['sock'] if info else None
+
+    def _start_shared_download(self, sender: str, fname: str) -> None:
+        """登记并启动下载任务，拒绝同一用户的同名并发下载。"""
+        fname = self._safe_filename(fname)
+        key = (sender, fname)
+        with self.active_downloads_lock:
+            if key in self.active_downloads:
+                self._upload_reply(sender, f'文件 {fname} 正在下载，请勿重复请求')
+                return
+            self.active_downloads.add(key)
+        try:
+            self._file_workers.submit(self._shared_download_worker, sender, fname)
+        except Exception:
+            with self.active_downloads_lock:
+                self.active_downloads.discard(key)
+            raise
+
+    def _shared_download_worker(self, sender: str, fname: str) -> None:
+        key = (sender, fname)
+        try:
+            self._send_shared_file(sender, fname)
+        finally:
+            with self.active_downloads_lock:
+                self.active_downloads.discard(key)
 
     def _send_shared_file(self, sender: str, fname: str) -> None:
         """分块流式发送共享文件（不再整文件读入内存）"""
@@ -1954,8 +2050,16 @@ class Server:
     @staticmethod
     def _safe_filename(fname: str) -> str:
         """清理文件名，防止路径穿越与非法字符"""
-        fname = os.path.basename(fname.replace('\\', '/')).strip()
+        if not isinstance(fname, str):
+            return ''
+        fname = os.path.basename(fname.replace('\\', '/')).strip().rstrip(' .')
         fname = ''.join(c for c in fname if c not in '\r\n\t' and ord(c) >= 32)
+        if fname in ('', '.', '..') or len(fname.encode('utf-8')) > 255:
+            return ''
+        if fname.split('.')[0].upper() in {
+                'CON', 'PRN', 'AUX', 'NUL', *(f'COM{i}' for i in range(1, 10)),
+                *(f'LPT{i}' for i in range(1, 10))}:
+            return ''
         return fname
 
     def _upload_reply(self, sender: str, reason: str) -> None:
@@ -1966,7 +2070,10 @@ class Server:
     def _upload_start(self, sender: str, msg: dict) -> None:
         """开始接收分块上传"""
         fname = self._safe_filename(msg.get('filename', ''))
-        total_size = int(msg.get('total_size', 0) or 0)
+        try:
+            total_size = int(msg.get('total_size', 0) or 0)
+        except (TypeError, ValueError):
+            total_size = 0
 
         if not fname:
             self._upload_reply(sender, '文件名无效')
@@ -1984,7 +2091,8 @@ class Server:
             self._upload_reply(sender, f'共享文件已达上限 ({MAX_SHARED_FILES}个)')
             return
 
-        tmp_path = os.path.join(SHARED_FILE_DIR, f'.upload_{sender}_{int(time.time())}.part')
+        tmp_path = os.path.join(
+            SHARED_FILE_DIR, f'.upload_{sender}_{int(time.time())}_{uuid.uuid4().hex[:8]}.part')
         try:
             fp = open(tmp_path, 'wb')
         except OSError as e:
@@ -1994,7 +2102,7 @@ class Server:
         with self.uploads_lock:
             old = self.uploads.pop(sender, None)
             self.uploads[sender] = {
-                'fp': fp, 'fname': fname, 'received': 0,
+                'fp': fp, 'fname': fname, 'received': 0, 'next_index': 0,
                 'total': total_size, 'path': tmp_path,
                 'hasher': hashlib.sha256()  # 增量累积，用于校验内容完整性
             }
@@ -2013,19 +2121,34 @@ class Server:
             self._send_msg(sock, {'type': 'upload_accepted', 'filename': fname})
 
     def _upload_chunk(self, sender: str, msg: dict) -> None:
-        """写入一个上传分块（增量累积 SHA-256）"""
+        """按序写入上传分块，并在每次写入前强制检查声明的总大小。"""
+        error = None
         with self.uploads_lock:
             info = self.uploads.get(sender)
-        if not info:
-            return
-        try:
-            binary = base64.b64decode(msg.get('data', ''))
-            info['fp'].write(binary)
-            info['received'] += len(binary)
-            info['hasher'].update(binary)
-        except Exception as e:
-            self._log(f"接收上传分块失败 ({sender}): {e}")
-            self._abort_upload(sender, '接收分块失败')
+            if not info:
+                return
+            try:
+                index = msg.get('index')
+                if not isinstance(index, int) or isinstance(index, bool) or index != info['next_index']:
+                    raise ValueError(f"分块序号错乱（期望 {info['next_index']}，收到 {index}）")
+                data = msg.get('data', '')
+                if not isinstance(data, str):
+                    raise ValueError('分块数据必须是 base64 字符串')
+                binary = base64.b64decode(data, validate=True)
+                if not binary or len(binary) > FILE_CHUNK_SIZE:
+                    raise ValueError('分块为空或超过 256KB')
+                if info['received'] + len(binary) > info['total']:
+                    raise ValueError('上传数据超过声明的文件大小')
+                info['fp'].write(binary)
+                info['received'] += len(binary)
+                info['next_index'] += 1
+                info['hasher'].update(binary)
+            except Exception as e:
+                error = e
+        if error is not None:
+            # 在释放 uploads_lock 之后再回复，避免与持有 clients_lock 的踢人路径形成锁反转。
+            self._log(f"接收上传分块失败 ({sender}): {error}")
+            self._abort_upload(sender, f'接收分块失败：{error}')
 
     @staticmethod
     def _file_sha256(path: str, limit: int) -> str:
@@ -2043,6 +2166,9 @@ class Server:
 
     def _upload_end(self, sender: str, msg: dict) -> None:
         """结束上传：校验大小与哈希后落盘"""
+        if msg.get('abort'):
+            self._abort_upload(sender)
+            return
         with self.uploads_lock:
             info = self.uploads.pop(sender, None)
         if not info:
@@ -2062,18 +2188,24 @@ class Server:
             self._upload_reply(sender, f'文件不完整（收到 {info["received"]} 字节，期望 {info["total"]} 字节）')
             return
 
-        # 内容完整性校验：客户端声明的哈希必须与实际写入内容一致
+        # v2 强制要求 SHA-256，不再允许通过省略哈希跳过内容校验。
         client_hash = msg.get('sha256', '')
-        if isinstance(client_hash, str) and client_hash:
-            actual = self._file_sha256(info['path'], info['received'])
-            if actual != client_hash.lower():
-                self._log(f"⚠️ 上传哈希不符: {fname} 期望 {client_hash[:12]} 实际 {actual[:12]}")
-                try:
-                    os.remove(info['path'])
-                except OSError:
-                    pass
-                self._upload_reply(sender, '文件内容校验失败（哈希不匹配），请重试')
-                return
+        if not isinstance(client_hash, str) or not re.fullmatch(r'[0-9a-fA-F]{64}', client_hash):
+            try:
+                os.remove(info['path'])
+            except OSError:
+                pass
+            self._upload_reply(sender, '缺少有效的 SHA-256 校验值，文件未保存')
+            return
+        actual = info['hasher'].hexdigest()
+        if actual != client_hash.lower():
+            self._log(f"⚠️ 上传哈希不符: {fname} 期望 {client_hash[:12]} 实际 {actual[:12]}")
+            try:
+                os.remove(info['path'])
+            except OSError:
+                pass
+            self._upload_reply(sender, '文件内容校验失败（哈希不匹配），请重试')
+            return
 
         file_path = os.path.join(SHARED_FILE_DIR, fname)
         try:
@@ -2088,6 +2220,10 @@ class Server:
             return
 
         self._log(f"📤 用户 {sender} 上传共享文件: {fname} ({info['received']} 字节)")
+        sock = self._get_client_sock(sender)
+        if sock:
+            self._send_msg(sock, {'type': 'shared_file_saved', 'filename': fname,
+                                  'size': info['received'], 'sha256': actual})
         self._broadcast_system(f"📤 {sender} 上传了新文件: {fname}")
 
     def _abort_upload(self, sender: str, reason: str = '') -> None:
@@ -2122,7 +2258,7 @@ class Server:
             return
 
         current_files = self._list_shared_files()
-        if len(current_files) >= MAX_SHARED_FILES:
+        if fname not in current_files and len(current_files) >= MAX_SHARED_FILES:
             with self.clients_lock:
                 sender_sock = self.clients[sender]['sock'] if sender in self.clients else None
             if sender_sock:
@@ -2144,13 +2280,15 @@ class Server:
 
     # ============ 广播方法 ============
 
-    def _broadcast_public(self, sender: str, content: str, is_admin: bool = False) -> None:
+    def _broadcast_public(self, sender: str, content: str, is_admin: bool = False,
+                          sent_time: float | None = None) -> None:
         """广播公开消息"""
         data = {
             'type': 'public_message',
             'from': sender,
             'content': content,
-            'is_admin': is_admin
+            'is_admin': is_admin,
+            'time': sent_time if sent_time is not None else time.time()
         }
         with self.clients_lock:
             socks = list(self._client_socks())
@@ -2164,7 +2302,8 @@ class Server:
 
     def _broadcast_system(self, content: str, send_user_list: bool = False, is_broadcast: bool = False) -> None:
         """广播系统消息"""
-        data: dict = {'type': 'system_message', 'content': content, 'is_broadcast': is_broadcast}
+        data: dict = {'type': 'system_message', 'content': content,
+                      'is_broadcast': is_broadcast, 'time': time.time()}
         with self.clients_lock:
             if send_user_list:
                 data['user_list'] = list(self.clients.keys())
@@ -2210,14 +2349,15 @@ class Server:
                 for username, info in self.clients.items():
                     mac = info.get('mac', '未知MAC')
                     hw_fingerprint = info.get('hardware_fingerprint', '')
-                    if hw_fingerprint:
-                        display = f"{username} ({mac}) [指纹:{hw_fingerprint}]"
-                    else:
-                        display = f"{username} ({mac})"
+                    short_hw = f"{hw_fingerprint[:8]}…" if len(hw_fingerprint) > 8 else hw_fingerprint
+                    display = (f"{username} ({mac}) [指纹:{short_hw}]" if short_hw
+                               else f"{username} ({mac})")
                     user_list.append(display)
             self.user_listbox.delete(0, tk.END)
             for u in user_list:
                 self.user_listbox.insert(tk.END, u)
+            if getattr(self, 'user_frame', None):
+                self.user_frame.config(text=f"👥 在线用户 ({len(user_list)})")
         except tk.TclError:
             pass
 
@@ -2539,34 +2679,39 @@ class Server:
             self._broadcast_system("管理员已清空群聊记录", is_broadcast=True)
             self._log("管理员清空了所有群聊记录")
 
+    def _selected_usernames(self) -> list:
+        """读取用户列表中选中的用户名（支持多选），自动忽略保留管理员。"""
+        names = []
+        for index in self.user_listbox.curselection():
+            raw = self.user_listbox.get(index)
+            username = raw.split(' (')[0] if ' (' in raw else raw
+            if username == ADMIN_NAME:
+                continue
+            if username not in names:
+                names.append(username)
+        return names
+
     def _mute_user_dialog(self) -> None:
-        """禁言用户对话框"""
-        sel = self.user_listbox.curselection()
-        if not sel:
-            messagebox.showinfo("提示", "请先选择要禁言的用户")
-            return
-
-        username_raw = self.user_listbox.get(sel[0])
-        username = username_raw.split(' (')[0] if ' (' in username_raw else username_raw
-
-        if username == ADMIN_NAME:
-            messagebox.showinfo("提示", "不能禁言管理员")
+        """禁言用户对话框（支持多选）"""
+        names = self._selected_usernames()
+        if not names:
+            messagebox.showinfo("提示", "请先选择要禁言的用户（管理员不可禁言）")
             return
 
         duration = simpledialog.askinteger(
             "禁言用户",
-            f"请输入禁言 {username} 的时长（分钟）：\n(0表示永久禁言)",
+            f"请输入禁言 {len(names)} 位用户（{'、'.join(names)}）的时长（分钟）：\n(0表示永久禁言)",
             minvalue=0, maxvalue=43200,
             parent=self.root
         )
         if duration is None:
             return
-        if duration == 0:
-            self._mute_user(username, 43200)
-            messagebox.showinfo("成功", f"用户 {username} 已被永久禁言")
-        else:
+        for username in names:
             self._mute_user(username, duration)
-            messagebox.showinfo("成功", f"用户 {username} 已被禁言 {duration} 分钟")
+        if duration == 0:
+            messagebox.showinfo("成功", f"{len(names)} 位用户已被永久禁言")
+        else:
+            messagebox.showinfo("成功", f"{len(names)} 位用户已被禁言 {duration} 分钟")
 
     def _unmute_user_dialog(self) -> None:
         """解除禁言对话框"""
@@ -2599,8 +2744,7 @@ class Server:
 
         with self.mute_lock:
             for username in sorted(self.muted_users.keys()):
-                remaining = max(0, int((self.muted_users[username] - time.time()) // 60))
-                listbox.insert(tk.END, f"{username} (剩余 {remaining} 分钟)")
+                listbox.insert(tk.END, f"{username} ({_mute_remaining_text(self.muted_users[username])})")
 
         def do_unmute() -> None:
             sel = listbox.curselection()
@@ -2682,24 +2826,21 @@ class Server:
         return kicked
 
     def _kick_user(self) -> None:
-        """踢出用户"""
-        sel = self.user_listbox.curselection()
-        if not sel:
-            messagebox.showinfo("提示", "请先选择要踢出的用户")
+        """踢出用户（支持多选）"""
+        names = self._selected_usernames()
+        if not names:
+            messagebox.showinfo("提示", "请先选择要踢出的用户（管理员不可踢出）")
             return
-        username_raw = self.user_listbox.get(sel[0])
-        username = username_raw.split(' (')[0] if ' (' in username_raw else username_raw
-        if username == ADMIN_NAME:
-            messagebox.showinfo("提示", "不能踢出管理员")
+        if not messagebox.askyesno("确认", f"确定要踢出以下 {len(names)} 位用户吗？\n{'、'.join(names)}"):
             return
-        with self.clients_lock:
-            if username not in self.clients:
-                messagebox.showinfo("提示", "该用户已不在线")
-                return
-        if messagebox.askyesno("确认", f"确定要踢出用户 {username} 吗？"):
+        kicked = []
+        for username in names:
             if self._kick_username(username, '您已被管理员踢出'):
-                self._log(f"管理员踢出用户 {username}")
-                self._broadcast_system(f"用户 {username} 已被管理员踢出", send_user_list=True)
+                kicked.append(username)
+        if kicked:
+            summary = "、".join(kicked)
+            self._log(f"管理员踢出用户: {summary}")
+            self._broadcast_system(f"用户 {summary} 已被管理员踢出", send_user_list=True)
 
     def _broadcast_msg(self) -> None:
         """广播消息"""

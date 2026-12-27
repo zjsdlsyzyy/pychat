@@ -312,7 +312,8 @@ def t05_client_username():
     check("过长拒绝", cli.Client._validate_username("x" * 31)[0] is False)
     check("含括号拒绝", cli.Client._validate_username("bad(name)")[0] is False)
     check("含控制字符拒绝", cli.Client._validate_username("ab\x01")[0] is False)
-    check("纯中文通过", cli.Client._validate_username("管理员")[0] is True)
+    check("普通中文用户名通过", cli.Client._validate_username("小明明")[0] is True)
+    check("保留管理员用户名拒绝", cli.Client._validate_username("管理员")[0] is False)
     check("显示名解析(带MAC)", cli.Client._pure_username("alice (AA:BB:CC:DD:EE:FF)") == "alice")
     check("显示名解析(带未读)", cli.Client._pure_username("bob (3)") == "bob")
     check("显示名解析(带指纹)", cli.Client._pure_username("c (AA:BB) [指纹:ff]") == "c")
@@ -435,12 +436,111 @@ def t09_extra_limits():
           srv.Server._safe_filename("..\\..\\x.txt") == "x.txt")
 
 
+def t10_v2_hardening():
+    print("\n[10] v2 安全与可靠性改进")
+    p1 = STATE["p1"]
+
+    # 保留管理员名
+    admin = Peer("管理员")
+    admin.send({"type": "login", "username": "管理员", "device_id": "c" * 32})
+    err = admin.wait("error", 5)
+    check("保留用户名“管理员”无法登录",
+          err is not None and "保留" in err.get("reason", ""), str(err))
+    admin.close()
+
+    # 畸形 file_request 不再打断连接
+    p1.drain()
+    p1.send({"type": "file_request", "to": "ghost"})
+    err = p1.wait("error", 5)
+    check("畸形 file_request 返回错误而非断连",
+          err is not None and "无效" in err.get("reason", ""), str(err))
+    p1.drain()
+    p1.send({"type": "public_message", "content": "still-alive-v2"})
+    echo = p1.wait("public_message", 5)
+    check("畸形报文后连接仍存活", echo is not None and echo.get("content") == "still-alive-v2")
+    check("群聊广播包含服务端时间戳",
+          echo is not None and isinstance(echo.get("time"), (int, float)))
+
+    # 上传分块超过声明大小
+    name = "regress_over.bin"
+    p1.drain()
+    p1.send({"type": "upload_shared_file_start", "filename": name, "total_size": 10})
+    check("超量上传 start 被接受", p1.wait("upload_accepted", 5) is not None)
+    p1.send({"type": "upload_shared_file_chunk", "filename": name, "index": 0,
+             "data": base64.b64encode(b"x" * 100).decode()})
+    err = p1.wait("error", 5)
+    check("上传分块超过声明大小会被中止",
+          err is not None and ("超过" in err.get("reason", "") or "分块" in err.get("reason", "")),
+          str(err))
+    check("超量上传不落盘", not os.path.exists(os.path.join(srv.SHARED_FILE_DIR, name)))
+    check("超量上传临时文件被清理",
+          not [x for x in os.listdir(srv.SHARED_FILE_DIR) if x.endswith(".part")])
+
+    # 分块序号必须从 0 连续
+    name2 = "regress_order.bin"
+    p1.drain()
+    p1.send({"type": "upload_shared_file_start", "filename": name2, "total_size": 4})
+    p1.wait("upload_accepted", 5)
+    p1.send({"type": "upload_shared_file_chunk", "filename": name2, "index": 1,
+             "data": base64.b64encode(b"abcd").decode()})
+    err = p1.wait("error", 5)
+    check("分块序号乱序会被中止",
+          err is not None and "序号" in err.get("reason", ""), str(err))
+
+    # v2 强制要求 SHA-256
+    name3 = "regress_nohash.bin"
+    p1.drain()
+    p1.send({"type": "upload_shared_file_start", "filename": name3, "total_size": 4})
+    p1.wait("upload_accepted", 5)
+    p1.send({"type": "upload_shared_file_chunk", "filename": name3, "index": 0,
+             "data": base64.b64encode(b"abcd").decode()})
+    p1.send({"type": "upload_shared_file_end", "filename": name3, "total_size": 4, "sha256": ""})
+    err = p1.wait("error", 5)
+    check("缺少 SHA-256 的上传被拒绝",
+          err is not None and "SHA-256" in err.get("reason", ""), str(err))
+    check("缺少哈希的文件不落盘",
+          not os.path.exists(os.path.join(srv.SHARED_FILE_DIR, name3)))
+
+    # 永久禁言
+    p1.drain()
+    server._mute_user("alice", 0)
+    with server.mute_lock:
+        check("永久禁言记录为 inf", server.muted_users.get("alice") == float("inf"))
+    muted_msg = p1.wait("muted", 5)
+    check("被禁言者收到 permanent 标记",
+          muted_msg is not None and muted_msg.get("permanent") is True, str(muted_msg))
+    p1.drain()
+    p1.send({"type": "public_message", "content": "blocked-by-perm-mute"})
+    err = p1.wait("error", 5)
+    check("永久禁言提示为“永久”",
+          err is not None and "永久" in err.get("reason", ""), str(err))
+    server._unmute_user("alice")
+    with server.mute_lock:
+        check("永久禁言可以解除", "alice" not in server.muted_users)
+
+    # IPv6 文本规范化
+    check("IPv6 规范化", srv._normalize_ip("2001:0db8::0001") == "2001:db8::1")
+    server.blacklist.add(srv._normalize_ip("2001:0db8::0001"))
+    blocked, _ = server._is_blacklisted("2001:db8::1")
+    check("IPv6 压缩写法也能命中黑名单", blocked)
+    server.blacklist.discard("2001:db8::1")
+
+    # 文件名与地址解析的边界
+    check("拒绝 '.' / '..' 文件名",
+          srv.Server._safe_filename(".") == "" and srv.Server._safe_filename("..") == "")
+    check("拒绝 Windows 保留设备名", srv.Server._safe_filename("CON") == "")
+    check("永久禁言显示文本", srv._mute_remaining_text(float("inf")) == "永久")
+    check("解析 IPv4:端口", cli.Client._parse_server_address("192.168.1.5:9999") == ("192.168.1.5", 9999))
+    check("解析 [IPv6]:端口", cli.Client._parse_server_address("[::1]:9999") == ("::1", 9999))
+    check("解析裸 IPv6", cli.Client._parse_server_address("fe80::1") == ("fe80::1", 9999))
+
+
 def run():
     try:
         for fn in (t01_deque, t02_login_and_limits, t03_shared_file_hash,
                    t04_client_hash_verify, t05_client_username,
                    t06_server_validate_ip, t07_kick_and_blacklist_tabs,
-                   t08_blacklist_ui_builds, t09_extra_limits):
+                   t08_blacklist_ui_builds, t09_extra_limits, t10_v2_hardening):
             fn()
     except Exception as e:
         import traceback
@@ -450,7 +550,8 @@ def run():
         print("\n清理...")
         for k in ("p1", "p2"):
             if STATE.get(k): STATE[k].close()
-        for f in (FNAME, "regress_bad.bin"):
+        for f in (FNAME, "regress_bad.bin", "regress_over.bin",
+                  "regress_order.bin", "regress_nohash.bin"):
             try:
                 p = os.path.join(srv.SHARED_FILE_DIR, f)
                 if os.path.exists(p): os.remove(p)

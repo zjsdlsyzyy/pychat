@@ -1,12 +1,12 @@
 # pychat 运行依赖
 #
-# 当前 pychat v1.0.0 全部使用 Python 标准库实现，
+# 当前 pychat v2.0.0 全部使用 Python 标准库实现，
 # 无需安装任何第三方依赖即可运行。
 #
 # 安装方式：
 #   pip install -r requirements.txt
 #
-# 最低 Python 版本：3.8（代码使用 f-string 与类型注解的新式写法）
+# 最低 Python 版本：3.10（源码使用 PEP 604 的 `X | None` 联合类型注解）
 # 推荐 Python 版本：3.10 及以上
 
 # ---- 运行时依赖 ----

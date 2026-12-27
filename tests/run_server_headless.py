@@ -29,6 +29,7 @@ spec.loader.exec_module(srv)
 root = tk.Tk(); root.withdraw()
 server = srv.Server(root)
 server._log = lambda m: print("[SRV]", m, flush=True)
+server._log_message = lambda tag, m: print(f"[SRV:{tag}]", m, flush=True)
 
 STOP = os.path.join(BASE, "_stop.flag")
 if os.path.exists(STOP): os.remove(STOP)

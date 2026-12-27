@@ -7,7 +7,7 @@ import base64
 import os
 import queue
 import tkinter as tk
-from tkinter import scrolledtext, messagebox, filedialog, ttk
+from tkinter import scrolledtext, messagebox, filedialog, ttk, simpledialog
 from datetime import datetime
 import ctypes
 import sys
@@ -67,35 +67,49 @@ except:
     TASKBAR_FLASH_SUPPORT = False
 
 # ---------- 协议常量（必须与 服务器.py 保持一致）----------
+APP_VERSION = "2.0.0"
+ADMIN_NAME = "管理员"
 SERVER_PORT = 9999            # 聊天服务端口
 DISCOVERY_PORT = 9998         # 局域网发现（UDP 广播）端口
 DISCOVERY_MAGIC = b"DISCOVER_CHAT_SERVER:v1"
 DISCOVERY_BROADCAST = '255.255.255.255'
 MAX_MESSAGE_LENGTH = 5000     # 单条聊天消息最大长度（与服务端一致）
+MAX_CHAT_LINES = 5000
+
+from ui_theme import COLORS, apply_theme, button, format_size
 
 
 class Client:
     CHUNK_SIZE = 65536
     FILE_CHUNK_SIZE = 256 * 1024                      # 共享文件分块大小（与服务器一致）
     MAX_SHARED_FILE_SIZE = 512 * 1024 * 1024          # 单个共享文件上限
-    MAX_BODY_SIZE = 500 * 1024 * 1024
+    MAX_BODY_SIZE = 16 * 1024 * 1024
     HEARTBEAT_INTERVAL = 5
     RECV_TIMEOUT = 10
+    MAX_RECV_SECONDS = 120
     QUEUE_BATCH_SIZE = 30
     GUI_UPDATE_INTERVAL = 100
-    MAX_RECV_TIMEOUT_COUNT = 30
+    MAX_RECV_TIMEOUT_COUNT = 3
 
     def __init__(self, root):
         self.root = root
-        self.root.title("局域网聊天室客户端")
-        self.root.geometry("900x600")
-        self.root.minsize(700, 500)
+        self.root.title(f"pychat v{APP_VERSION}")
+        self.root.geometry("1080x700")
+        self.root.minsize(860, 580)
+        apply_theme(self.root)
 
         self.sock = None
+        self.server_port = SERVER_PORT
         self.username = None
         self.device_id = None
         self.connected = False
         self.send_lock = threading.Lock()
+        self._connection_generation = 0
+        self._closing = False
+        self._reconnect_after_id = None
+        self._reconnect_pending = False
+        self._connection_state = "disconnected"
+        self._last_reconnect_error = ""
 
         self.msg_queue = queue.Queue(maxsize=1000)
         self.private_windows = {}
@@ -120,12 +134,18 @@ class Client:
         self.max_private_messages = 1000
         self.muted = False
         self.muted_until = 0
+        self.muted_permanent = False
         # 重连相关
         self.reconnect_attempts = 0
         self.max_reconnect_attempts = 10
         self.reconnect_delay = 2
+        self.user_filter_var = tk.StringVar()
         # 共享文件下载缓存
         self._shared_download = {}  # filename -> {fp, total_size, received, save_path}
+        self._active_uploads = set()
+        self._uploads_lock = threading.Lock()
+        self._upload_wait = {}
+        self._upload_error = {}
         # 缓存硬件指纹（避免每次登录重复调用子进程）
         self._cached_hw_fingerprint = None
 
@@ -362,6 +382,8 @@ class Client:
             return False, "不能为空"
         if len(name) > 30:
             return False, "长度不能超过30个字符"
+        if name == ADMIN_NAME:
+            return False, f'"{ADMIN_NAME}" 是服务器保留用户名'
         illegal = '\n\r\t|/\\:()'
         for c in illegal:
             if c in name:
@@ -436,53 +458,68 @@ class Client:
         return unique
 
     def setup_login_ui(self):
-        self.login_frame = tk.Frame(self.root)
-        self.login_frame.pack(padx=20, pady=20)
+        self.login_frame = tk.Frame(self.root, bg=COLORS["bg"])
+        self.login_frame.pack(fill='both', expand=True)
 
-        tk.Label(self.login_frame, text="🎉 局域网聊天室",
-                 font=("Microsoft YaHei", 16, "bold")).grid(row=0, columnspan=3, pady=(0, 20))
-        tk.Label(self.login_frame, text="用户名：", font=("Microsoft YaHei", 10)).grid(row=1, column=0, sticky='w', pady=5)
-        self.name_entry = tk.Entry(self.login_frame, width=30, font=("Microsoft YaHei", 10))
-        self.name_entry.grid(row=1, column=1, columnspan=2, padx=10, pady=5)
+        card = tk.Frame(self.login_frame, bg=COLORS["surface"], highlightthickness=1,
+                        highlightbackground=COLORS["border"], padx=34, pady=26)
+        card.place(relx=0.5, rely=0.5, anchor='center', width=560)
+
+        tk.Label(card, text="pychat", bg=COLORS["surface"], fg=COLORS["primary"],
+                 font=("Microsoft YaHei", 26, "bold")).pack(anchor='w')
+        tk.Label(card, text=f"局域网即时聊天 · v{APP_VERSION}", bg=COLORS["surface"],
+                 fg=COLORS["muted"], font=("Microsoft YaHei", 10)).pack(anchor='w', pady=(0, 18))
+
+        form = tk.Frame(card, bg=COLORS["surface"])
+        form.pack(fill='x')
+        form.grid_columnconfigure(1, weight=1)
+
+        tk.Label(form, text="用户名", bg=COLORS["surface"], fg=COLORS["text"],
+                 font=("Microsoft YaHei", 10)).grid(row=0, column=0, sticky='w', pady=6)
+        self.name_entry = ttk.Entry(form, width=32, style="TEntry")
+        self.name_entry.grid(row=0, column=1, sticky='ew', padx=(12, 0), pady=6)
         self.name_entry.focus()
         self.name_entry.bind('<Return>', lambda e: self.login())
 
-        tk.Label(self.login_frame, text="服务器IP：", font=("Microsoft YaHei", 10)).grid(row=2, column=0, sticky='w', pady=5)
-        self.ip_entry = tk.Entry(self.login_frame, width=30, font=("Microsoft YaHei", 10))
+        tk.Label(form, text="服务器 IP", bg=COLORS["surface"], fg=COLORS["text"],
+                 font=("Microsoft YaHei", 10)).grid(row=1, column=0, sticky='w', pady=6)
+        self.ip_entry = ttk.Entry(form, width=32, style="TEntry")
         self.ip_entry.insert(0, "127.0.0.1")
-        self.ip_entry.grid(row=2, column=1, columnspan=2, padx=10, pady=5)
+        self.ip_entry.grid(row=1, column=1, sticky='ew', padx=(12, 0), pady=6)
         self.ip_entry.bind('<Return>', lambda e: self.login())
 
-        # IP 模式选择
-        tk.Label(self.login_frame, text="协议模式：", font=("Microsoft YaHei", 10)).grid(row=3, column=0, sticky='w', pady=5)
-        mode_frame = tk.Frame(self.login_frame)
-        mode_frame.grid(row=3, column=1, columnspan=2, sticky='w', padx=10, pady=5)
-        tk.Radiobutton(mode_frame, text="自动", variable=self.ip_mode_var,
-                       value="auto", font=("Microsoft YaHei", 9)).pack(side='left', padx=5)
-        tk.Radiobutton(mode_frame, text="IPv4", variable=self.ip_mode_var,
-                       value="ipv4", font=("Microsoft YaHei", 9)).pack(side='left', padx=5)
-        tk.Radiobutton(mode_frame, text="IPv6", variable=self.ip_mode_var,
-                       value="ipv6", font=("Microsoft YaHei", 9)).pack(side='left', padx=5)
+        tk.Label(form, text="协议模式", bg=COLORS["surface"], fg=COLORS["text"],
+                 font=("Microsoft YaHei", 10)).grid(row=2, column=0, sticky='w', pady=6)
+        mode_frame = tk.Frame(form, bg=COLORS["surface"])
+        mode_frame.grid(row=2, column=1, sticky='w', padx=(12, 0), pady=6)
+        for text, value in (("自动", "auto"), ("IPv4", "ipv4"), ("IPv6", "ipv6")):
+            tk.Radiobutton(mode_frame, text=text, variable=self.ip_mode_var, value=value,
+                           bg=COLORS["surface"], activebackground=COLORS["surface"],
+                           fg=COLORS["text"], font=("Microsoft YaHei", 9),
+                           selectcolor=COLORS["surface"]).pack(side='left', padx=(0, 8))
 
-        # 扫描按钮
-        tk.Button(self.login_frame, text="🔍 扫描局域网服务器",
-                  command=self.scan_servers, width=18, height=1,
-                  font=("Microsoft YaHei", 10),
-                  bg="#2196F3", fg="white").grid(row=4, columnspan=3, pady=(5, 0))
+        button_row = tk.Frame(card, bg=COLORS["surface"])
+        button_row.pack(fill='x', pady=(16, 4))
+        button(button_row, "🔍 扫描局域网服务器", self.scan_servers, kind="Primary").pack(
+            side='left', fill='x', expand=True)
+        button(button_row, "登录连接", self.login, kind="Success").pack(
+            side='left', fill='x', expand=True, padx=(8, 0))
 
-        tk.Label(self.login_frame, text="发现的服务器：",
-                 font=("Microsoft YaHei", 10)).grid(row=5, column=0, sticky='w', pady=(10, 0))
-        self.server_listbox = tk.Listbox(self.login_frame, height=5,
-                                         font=("Microsoft YaHei", 10))
-        self.server_listbox.grid(row=6, column=0, columnspan=3, sticky='ew', padx=5, pady=5)
+        tk.Label(card, text="发现的服务器（双击选择）", bg=COLORS["surface"], fg=COLORS["muted"],
+                 font=("Microsoft YaHei", 9)).pack(anchor='w', pady=(14, 4))
+        self.server_listbox = tk.Listbox(card, height=4, font=("Microsoft YaHei", 10),
+                                         relief='flat', highlightthickness=1,
+                                         highlightbackground=COLORS["border"])
+        self.server_listbox.pack(fill='x')
         self.server_listbox.bind('<Double-Button-1>', self._select_discovered_server)
-        self.scan_status_label = tk.Label(self.login_frame, text="",
-                                          font=("Microsoft YaHei", 9), fg="#666")
-        self.scan_status_label.grid(row=7, columnspan=3, pady=(0, 5))
+        self.scan_status_label = tk.Label(card, text="输入服务器 IP，或扫描发现同一局域网内的服务器",
+                                          bg=COLORS["surface"], fg=COLORS["muted"],
+                                          font=("Microsoft YaHei", 9), anchor='w')
+        self.scan_status_label.pack(fill='x', pady=(6, 0))
 
-        tk.Button(self.login_frame, text="登录连接", width=20, height=2,
-                  command=self.login, font=("Microsoft YaHei", 10, "bold"),
-                  bg="#4CAF50", fg="white").grid(row=8, columnspan=3, pady=20)
+        tk.Label(card, text="提示：Enter 发送消息，Ctrl + Enter 换行；聊天流量未加密，请在可信局域网内使用。",
+                 bg=COLORS["surface"], fg=COLORS["muted"], font=("Microsoft YaHei", 8),
+                 wraplength=490, justify='left').pack(anchor='w', pady=(16, 0))
 
     def scan_servers(self):
         self.server_listbox.delete(0, tk.END)
@@ -503,126 +540,156 @@ class Client:
         self.server_listbox.delete(0, tk.END)
         if servers:
             for ip, port in servers:
-                self.server_listbox.insert(tk.END, f"{ip}:{port}")
+                shown = f"[{ip}]:{port}" if self._is_ipv6(ip) and not ip.startswith('[') else f"{ip}:{port}"
+                self.server_listbox.insert(tk.END, shown)
             self.scan_status_label.config(text=f"发现 {len(servers)} 个服务器")
         else:
             self.server_listbox.insert(tk.END, "未发现服务器")
-            self.scan_status_label.config(text="未发现服务器（可能隐藏模式或网络问题）")
+            self.scan_status_label.config(text="未发现服务器（可能处于隐藏模式或网络受限）")
 
     def _select_discovered_server(self, event):
         sel = self.server_listbox.curselection()
-        if sel:
-            text = self.server_listbox.get(sel[0])
-            if ':' in text:
-                ip = text.split(':')[0]
-                self.ip_entry.delete(0, tk.END)
-                self.ip_entry.insert(0, ip)
+        if not sel:
+            return
+        text = self.server_listbox.get(sel[0])
+        if not text or text == "未发现服务器":
+            return
+        if text.startswith('[') and ']' in text:
+            ip = text[1:text.index(']')]
+        elif text.count(':') == 1:
+            ip = text.rsplit(':', 1)[0]
+        elif ':' in text:
+            ip = text.rsplit(':', 1)[0]
+        else:
+            return
+        self.ip_entry.delete(0, tk.END)
+        self.ip_entry.insert(0, ip)
+        self.scan_status_label.config(text=f"已选择服务器 {ip}")
 
     # ---------- 聊天UI ----------
     def setup_chat_ui(self):
-        self.chat_frame = tk.Frame(self.root)
+        self.chat_frame = tk.Frame(self.root, bg=COLORS["bg"])
         self.chat_frame.grid_rowconfigure(0, weight=1)
         self.chat_frame.grid_rowconfigure(1, weight=0)
         self.chat_frame.grid_columnconfigure(0, weight=3)
         self.chat_frame.grid_columnconfigure(1, weight=1)
 
-        chat_left_frame = tk.Frame(self.chat_frame)
-        chat_left_frame.grid(row=0, column=0, padx=(5, 2), pady=5, sticky='nsew')
+        chat_left_frame = tk.Frame(self.chat_frame, bg=COLORS["surface"],
+                                   highlightthickness=1, highlightbackground=COLORS["border"])
+        chat_left_frame.grid(row=0, column=0, padx=(10, 5), pady=(10, 5), sticky='nsew')
         chat_left_frame.grid_rowconfigure(0, weight=0)
         chat_left_frame.grid_rowconfigure(1, weight=1)
         chat_left_frame.grid_columnconfigure(0, weight=1)
 
-        title_frame = tk.Frame(chat_left_frame)
-        title_frame.grid(row=0, column=0, sticky='ew', pady=(0, 5))
+        title_frame = tk.Frame(chat_left_frame, bg=COLORS["surface"])
+        title_frame.grid(row=0, column=0, sticky='ew', padx=10, pady=(8, 4))
 
         # 连接状态指示器
-        self.status_canvas = tk.Canvas(title_frame, width=12, height=12, highlightthickness=0)
+        self.status_canvas = tk.Canvas(title_frame, width=12, height=12, highlightthickness=0,
+                                       bg=COLORS["surface"])
         self.status_canvas.pack(side='left', padx=(0, 5))
-        self.status_label = tk.Label(title_frame, text="已连接", font=("Microsoft YaHei", 9))
+        self.status_label = tk.Label(title_frame, text="已连接", font=("Microsoft YaHei", 9),
+                                     bg=COLORS["surface"])
         self.status_label.pack(side='left')
 
         self.group_title_label = tk.Label(title_frame, text="💬 群聊",
-                                          font=("Microsoft YaHei", 10, "bold"), bg="#f0f0f0")
-        self.group_title_label.pack(side='left', padx=(10, 0))
+                                          font=("Microsoft YaHei", 11, "bold"),
+                                          bg=COLORS["surface"], fg=COLORS["text"])
+        self.group_title_label.pack(side='left', padx=(14, 0))
 
-        self.private_unread_label = tk.Label(title_frame, text="💬 私聊: 0",
-                                             font=("Microsoft YaHei", 9), fg="#666666")
-        self.private_unread_label.pack(side='left', padx=(20, 0))
+        self.private_unread_label = tk.Label(title_frame, text="私聊未读: 0",
+                                             font=("Microsoft YaHei", 9),
+                                             bg=COLORS["surface"], fg=COLORS["muted"])
+        self.private_unread_label.pack(side='left', padx=(18, 0))
 
-        self.muted_label = tk.Label(title_frame, text="",
-                                    font=("Microsoft YaHei", 9), fg="#FF5722")
-        self.muted_label.pack(side='left', padx=(20, 0))
+        self.muted_label = tk.Label(title_frame, text="", bg=COLORS["surface"],
+                                    font=("Microsoft YaHei", 9), fg=COLORS["warning"])
+        self.muted_label.pack(side='left', padx=(14, 0))
 
-        tk.Button(title_frame, text="📁 共享文件", command=self.open_shared_files_window,
-                  font=("Microsoft YaHei", 9), bg="#4CAF50", fg="white").pack(side='right', padx=(5, 0))
+        button(title_frame, "📁 共享文件", self.open_shared_files_window,
+               kind="Success").pack(side='right', padx=(4, 0))
+        button(title_frame, "断开", self.disconnect_current).pack(side='right', padx=4)
+        self.reconnect_button = button(title_frame, "重连", self.manual_reconnect, kind="Primary")
+        self.reconnect_button.pack(side='right', padx=4)
 
-        self.chat_area = scrolledtext.ScrolledText(chat_left_frame, state='disabled',
-                                                   font=("Microsoft YaHei", 10))
+        self.chat_area = scrolledtext.ScrolledText(
+            chat_left_frame, state='disabled', font=("Microsoft YaHei", 10),
+            relief='flat', borderwidth=0, padx=12, pady=8, wrap='word')
         self.chat_area.grid(row=1, column=0, sticky='nsew')
         self.chat_area.bind('<Button-1>', lambda e: self.clear_group_unread())
-        self.chat_area.tag_config('system', foreground='#666666', font=("Microsoft YaHei", 9, "italic"))
-        self.chat_area.tag_config('self', foreground='#2196F3', font=("Microsoft YaHei", 10, "bold"))
-        self.chat_area.tag_config('other', foreground='#333333', font=("Microsoft YaHei", 10))
-        self.chat_area.tag_config('admin', foreground='#FF5722', font=("Microsoft YaHei", 10, "bold"))
-        self.chat_area.tag_config('broadcast', foreground='#D32F2F',
-                                  font=("Microsoft YaHei", 12, "bold"))
-        # 右键菜单（引用/复制）
+        self.chat_area.tag_config('system', foreground='#64748B', font=("Microsoft YaHei", 9, "italic"))
+        self.chat_area.tag_config('self', foreground='#2563EB', font=("Microsoft YaHei", 10, "bold"))
+        self.chat_area.tag_config('other', foreground='#172033', font=("Microsoft YaHei", 10))
+        self.chat_area.tag_config('admin', foreground='#C2410C', font=("Microsoft YaHei", 10, "bold"))
+        self.chat_area.tag_config('broadcast', foreground='#B91C1C',
+                                  font=("Microsoft YaHei", 11, "bold"))
+        self.chat_area.tag_config('search', background='#FDE68A')
+        # 右键菜单（引用/复制/搜索）
         self.chat_menu = tk.Menu(self.root, tearoff=0)
         self.chat_menu.add_command(label="💬 引用回复", command=self._quote_reply)
         self.chat_menu.add_command(label="📋 复制", command=self._copy_selected)
+        self.chat_menu.add_command(label="🔍 搜索聊天记录", command=self._find_in_chat)
         self.chat_area.bind('<Button-3>', self._show_chat_menu)
+        self.root.bind('<Control-f>', lambda e: self._find_in_chat())
 
         # 用户列表面板
-        user_frame = tk.Frame(self.chat_frame)
-        user_frame.grid(row=0, column=1, padx=(2, 5), pady=5, sticky='nsew')
+        user_frame = tk.Frame(self.chat_frame, bg=COLORS["surface"],
+                              highlightthickness=1, highlightbackground=COLORS["border"])
+        user_frame.grid(row=0, column=1, padx=(5, 10), pady=(10, 5), sticky='nsew')
         user_frame.grid_rowconfigure(0, weight=0)
-        user_frame.grid_rowconfigure(1, weight=1)
-        user_frame.grid_rowconfigure(2, weight=0)
+        user_frame.grid_rowconfigure(1, weight=0)
+        user_frame.grid_rowconfigure(2, weight=1)
+        user_frame.grid_rowconfigure(3, weight=0)
         user_frame.grid_columnconfigure(0, weight=1)
 
-        user_title_frame = tk.Frame(user_frame)
-        user_title_frame.grid(row=0, column=0, sticky='ew', pady=(0, 5))
-        tk.Label(user_title_frame, text="👥 在线用户", font=("Microsoft YaHei", 10, "bold"),
-                 bg="#f0f0f0").pack(side='left')
+        user_title_frame = tk.Frame(user_frame, bg=COLORS["surface"])
+        user_title_frame.grid(row=0, column=0, sticky='ew', padx=10, pady=(8, 4))
+        self.user_count_label = tk.Label(user_title_frame, text="👥 在线用户 (0)",
+                                         font=("Microsoft YaHei", 10, "bold"),
+                                         bg=COLORS["surface"], fg=COLORS["text"])
+        self.user_count_label.pack(side='left')
 
-        self.user_listbox = tk.Listbox(user_frame, font=("Microsoft YaHei", 10))
-        self.user_listbox.grid(row=1, column=0, sticky='nsew')
+        self.user_filter_entry = ttk.Entry(user_frame, textvariable=self.user_filter_var, style="TEntry")
+        self.user_filter_entry.grid(row=1, column=0, sticky='ew', padx=10, pady=(0, 4))
+        self.user_filter_var.trace_add('write', lambda *_: self.refresh_user_list_display())
+
+        self.user_listbox = tk.Listbox(user_frame, font=("Microsoft YaHei", 10), relief='flat',
+                                       highlightthickness=0, activestyle='none')
+        self.user_listbox.grid(row=2, column=0, sticky='nsew', padx=4)
         self.user_listbox.bind('<Double-Button-1>', self.open_private_chat)
 
-        user_btn_frame = tk.Frame(user_frame)
-        user_btn_frame.grid(row=2, column=0, sticky='ew', pady=(5, 0))
-        tk.Button(user_btn_frame, text="💬 私聊", command=self.private_chat_selected,
-                  font=("Microsoft YaHei", 9)).pack(side='left', fill='x', expand=True, padx=(0, 2))
-        tk.Button(user_btn_frame, text="📎 发送文件", command=self.send_file_to_selected,
-                  font=("Microsoft YaHei", 9)).pack(side='right', fill='x', expand=True, padx=(2, 0))
+        user_btn_frame = tk.Frame(user_frame, bg=COLORS["surface"])
+        user_btn_frame.grid(row=3, column=0, sticky='ew', padx=8, pady=8)
+        button(user_btn_frame, "💬 私聊", self.private_chat_selected, kind="Primary").pack(
+            side='left', fill='x', expand=True, padx=(0, 3))
+        button(user_btn_frame, "📎 发送文件", self.send_file_to_selected).pack(
+            side='right', fill='x', expand=True, padx=(3, 0))
 
         # 输入区域
-        input_frame = tk.Frame(self.chat_frame)
-        input_frame.grid(row=1, column=0, columnspan=2, padx=5, pady=5, sticky='ew')
+        input_frame = tk.Frame(self.chat_frame, bg=COLORS["surface"],
+                               highlightthickness=1, highlightbackground=COLORS["border"])
+        input_frame.grid(row=1, column=0, columnspan=2, padx=10, pady=(5, 10), sticky='ew')
         input_frame.grid_columnconfigure(0, weight=1)
         input_frame.grid_columnconfigure(1, weight=0)
         input_frame.grid_columnconfigure(2, weight=0)
 
         # 引用回复标签
-        self.reply_label = tk.Label(input_frame, text="", fg="#666666",
-                                    font=("Microsoft YaHei", 9), anchor='w')
-        self.reply_label.grid(row=0, column=0, sticky='w', padx=5)
+        self.reply_label = tk.Label(input_frame, text="", bg=COLORS["surface"],
+                                    fg=COLORS["muted"], font=("Microsoft YaHei", 9), anchor='w')
+        self.reply_label.grid(row=0, column=0, columnspan=3, sticky='w', padx=8, pady=(6, 0))
 
-        self.input_text = tk.Text(input_frame, height=4, font=("Microsoft YaHei", 10))
-        self.input_text.grid(row=1, column=0, sticky='ew', padx=(0, 5))
+        self.input_text = tk.Text(input_frame, height=4, font=("Microsoft YaHei", 10),
+                                  relief='flat', borderwidth=0, padx=8, pady=6)
+        self.input_text.grid(row=1, column=0, sticky='ew', padx=(4, 0), pady=6)
         self.input_text.bind('<Return>', self._on_input_return)
 
-        btn_frame = tk.Frame(input_frame)
-        btn_frame.grid(row=1, column=1, padx=(0, 5))
-        tk.Button(btn_frame, text="发送 (Enter)", width=10, height=2,
-                  command=self.send_public, font=("Microsoft YaHei", 9, "bold"),
-                  bg="#2196F3", fg="white").pack(fill='x')
+        btn_frame = tk.Frame(input_frame, bg=COLORS["surface"])
+        btn_frame.grid(row=1, column=1, padx=(6, 2))
+        button(btn_frame, "发送 (Enter)", self.send_public, kind="Primary").pack(fill='x')
 
-        btn_frame2 = tk.Frame(input_frame)
-        btn_frame2.grid(row=1, column=2)
-        tk.Button(btn_frame2, text="📎 文件", width=10, height=2,
-                  command=self.send_file_to_selected, font=("Microsoft YaHei", 9),
-                  bg="#FF9800", fg="white").pack(fill='x')
+        btn_frame2 = tk.Frame(input_frame, bg=COLORS["surface"])
+        btn_frame2.grid(row=1, column=2, padx=(2, 8))
+        button(btn_frame2, "📎 文件", self.send_file_to_selected).pack(fill='x')
 
         # 加载草稿
         self._load_draft()
@@ -632,14 +699,24 @@ class Client:
 
     # ---------- 连接状态指示器 ----------
     def update_connection_status(self):
-        if self.connected:
+        try:
             self.status_canvas.delete("all")
-            self.status_canvas.create_oval(2, 2, 10, 10, fill="#4CAF50", outline="")
-            self.status_label.config(text="已连接", fg="#4CAF50")
-        else:
-            self.status_canvas.delete("all")
-            self.status_canvas.create_oval(2, 2, 10, 10, fill="#FF5722", outline="")
-            self.status_label.config(text="未连接", fg="#FF5722")
+            if self.connected:
+                color, text = "#15803D", "已连接"
+            elif self._connection_state == "reconnecting":
+                color = "#C2410C"
+                suffix = f" {self.reconnect_attempts}/{self.max_reconnect_attempts}"
+                text = f"重连中{suffix}" + (f" · {self._last_reconnect_error}"
+                                            if self._last_reconnect_error else "")
+            else:
+                color, text = "#DC2626", "未连接"
+            self.status_canvas.create_oval(2, 2, 10, 10, fill=color, outline="")
+            self.status_label.config(text=text, fg=color)
+            reconnect_state = 'disabled' if (self.connected or not self.username) else 'normal'
+            if hasattr(self, 'reconnect_button'):
+                self.reconnect_button.config(state=reconnect_state)
+        except tk.TclError:
+            pass
 
     # ---------- 草稿自动保存 ----------
     def _load_draft(self):
@@ -693,6 +770,28 @@ class Client:
             self.root.clipboard_append(selected)
         except tk.TclError:
             pass
+
+    def _find_in_chat(self):
+        """在当前群聊显示内容中高亮查找关键字。"""
+        query = simpledialog.askstring("搜索聊天记录", "输入要查找的内容：", parent=self.root)
+        if not query:
+            return
+        self.chat_area.tag_remove('search', '1.0', tk.END)
+        start = '1.0'
+        count = 0
+        while True:
+            index = self.chat_area.search(query, start, stopindex=tk.END, nocase=True)
+            if not index:
+                break
+            end = f"{index}+{len(query)}c"
+            self.chat_area.tag_add('search', index, end)
+            self.chat_area.see(index)
+            start = end
+            count += 1
+        if count:
+            self.append_group_msg(f"🔍 已高亮 {count} 处“{query}”", system=True)
+        else:
+            messagebox.showinfo("搜索", f"未找到“{query}”", parent=self.root)
 
     def _on_input_return(self, event):
         if event.state & 0x4:  # Ctrl+Enter 换行
@@ -755,7 +854,9 @@ class Client:
         title = ""
         if parts:
             title = "(" + " | ".join(parts) + ") "
-        title += "局域网聊天室客户端"
+        title += f"pychat v{APP_VERSION} · 局域网聊天室"
+        if self.username:
+            title += f" · {self.username}"
         self.root.title(title)
 
         if group_unread > 0:
@@ -764,16 +865,17 @@ class Client:
             self.group_title_label.config(text="💬 群聊")
 
         if private_total > 0:
-            self.private_unread_label.config(text=f"💬 私聊: {private_total}", fg="#FF5722")
+            self.private_unread_label.config(text=f"私聊未读: {private_total}", fg="#DC2626")
         else:
-            self.private_unread_label.config(text="💬 私聊: 0", fg="#666666")
+            self.private_unread_label.config(text="私聊未读: 0", fg=COLORS["muted"])
 
         if self.muted:
-            remaining = max(0, int((self.muted_until - time.time()) // 60))
-            if remaining > 0:
-                self.muted_label.config(text=f"🔇 禁言中 ({remaining}分钟)")
+            if self.muted_permanent:
+                self.muted_label.config(text="🔇 永久禁言")
             else:
-                self.muted_label.config(text="🔇 禁言中")
+                remaining = max(0, int((self.muted_until - time.time()) // 60))
+                self.muted_label.config(
+                    text=f"🔇 禁言中 ({remaining}分钟)" if remaining > 0 else "🔇 禁言中")
         else:
             self.muted_label.config(text="")
 
@@ -783,35 +885,72 @@ class Client:
             self._start_flash()
 
     def refresh_user_list_display(self):
-        self.user_listbox.delete(0, tk.END)
+        try:
+            self.user_listbox.delete(0, tk.END)
+        except tk.TclError:
+            return
+        query = self.user_filter_var.get().strip().lower()
+        total = 0
+        shown = 0
         with self.users_lock:
             with self.private_unread_lock:
                 for u in self.online_users:
-                    # 服务器发送的用户名已经包含MAC和指纹，直接显示
+                    total += 1
                     display_name = u
-                    # 检查是否有私聊未读
                     pure_name = self._pure_username(u)
-                    if pure_name in self.private_unread and self.private_unread[pure_name] > 0:
-                        self.user_listbox.insert(tk.END, f"{display_name} ({self.private_unread[pure_name]})")
+                    unread = self.private_unread.get(pure_name, 0)
+                    if query and query not in display_name.lower() and query not in pure_name.lower():
+                        continue
+                    shown += 1
+                    if unread > 0:
+                        self.user_listbox.insert(tk.END, f"{display_name} ({unread})")
                     else:
                         self.user_listbox.insert(tk.END, display_name)
+        if hasattr(self, 'user_count_label'):
+            text = f"👥 在线用户 ({shown}/{total})" if query else f"👥 在线用户 ({total})"
+            self.user_count_label.config(text=text)
 
     # ============ 登录 ============
+    @staticmethod
+    def _parse_server_address(text):
+        """解析 IP、IP:端口、[IPv6]:端口，返回 (host, port)。"""
+        host = (text or "").strip()
+        port = SERVER_PORT
+        if host.startswith('[') and ']' in host:
+            end = host.index(']')
+            rest = host[end + 1:]
+            host = host[1:end]
+            if rest.startswith(':') and rest[1:].isdigit():
+                port = int(rest[1:])
+        elif host.count(':') == 1:
+            head, tail = host.rsplit(':', 1)
+            if tail.isdigit():
+                host, port = head, int(tail)
+        return host.strip(), port
+
     def login(self, attempt_reconnect=False):
         uname = self.name_entry.get().strip()
         server_ip = self.ip_entry.get().strip()
         if not uname:
             messagebox.showerror("提示", "用户名不能为空！")
-            return
+            return False
+        ok, reason = self._validate_username(uname)
+        if not ok:
+            messagebox.showerror("用户名无效", reason)
+            return False
         if not server_ip:
-            messagebox.showerror("提示", "服务器IP不能为空！")
-            return
+            messagebox.showerror("提示", "服务器 IP 不能为空！")
+            return False
         if not self._login_silent(attempt_reconnect=False):
-            messagebox.showerror("登录失败", "无法连接到服务器，请检查IP地址和网络")
+            messagebox.showerror("登录失败", "无法连接到服务器，请检查 IP 地址、端口和网络")
+            return False
+        return True
+
     # ============ 网络收发 ============
-    def send_msg(self, msg_dict):
-        with self.send_lock:
-            sock = self.sock
+    def send_msg(self, msg_dict, sock=None):
+        if sock is None:
+            with self.send_lock:
+                sock = self.sock
         if not sock:
             return False
         try:
@@ -822,23 +961,22 @@ class Client:
             with self.send_lock:
                 sock.sendall(header + raw)
             return True
-        except (socket.error, BrokenPipeError, ConnectionResetError):
+        except (socket.error, BrokenPipeError, ConnectionResetError, OSError):
             return False
         except Exception:
             return False
 
-    def recv_exact(self, n):
-        with self.send_lock:
-            sock = self.sock
+    def recv_exact(self, n, sock=None):
+        if sock is None:
+            with self.send_lock:
+                sock = self.sock
         if not sock:
             return None
         if n <= 0:
             return b''
         buf = bytearray()
         timeout_count = 0
-        # 整体截止时间 + 连续超时次数双保险：
-        # 慢速连接不会因反复重置计数而永久挂住，静默死连接也能及时判定失效
-        deadline = time.monotonic() + n / 1024 + self.RECV_TIMEOUT
+        deadline = time.monotonic() + min(n / (64 * 1024), self.MAX_RECV_SECONDS) + self.RECV_TIMEOUT
         while len(buf) < n:
             if time.monotonic() > deadline:
                 return None
@@ -853,41 +991,46 @@ class Client:
                 if timeout_count > self.MAX_RECV_TIMEOUT_COUNT:
                     return None
                 continue
-            except (socket.error, ConnectionResetError):
+            except (socket.error, ConnectionResetError, OSError):
                 return None
             except Exception:
                 return None
         return bytes(buf)
 
-    def recv_msg(self):
-        with self.send_lock:
-            sock = self.sock
+    def recv_msg(self, sock=None):
+        if sock is None:
+            with self.send_lock:
+                sock = self.sock
         if not sock:
             return None
         try:
-            head = self.recv_exact(4)
+            head = self.recv_exact(4, sock)
             if not head:
                 return None
             body_len = struct.unpack('>I', head)[0]
-            # 下限校验：拒绝 0 长度与超长报文
             if body_len <= 0 or body_len > self.MAX_BODY_SIZE:
                 return None
-            body = self.recv_exact(body_len)
+            body = self.recv_exact(body_len, sock)
             if body is None:
                 return None
             parsed = json.loads(body.decode('utf-8'))
-            # 后续处理全部按 dict 访问，非 dict 直接丢弃
             return parsed if isinstance(parsed, dict) else None
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             return None
         except Exception:
             return None
 
     # ============ 后台循环 ============
-    def receive_loop(self):
-        while self.connected and self.sock:
+    def _connection_is_current(self, sock, generation):
+        return (not self._closing and generation == self._connection_generation
+                and self.sock is sock)
+
+    def receive_loop(self, sock=None, generation=None):
+        if sock is None:
+            sock, generation = self.sock, self._connection_generation
+        while self._connection_is_current(sock, generation) and self.connected:
             try:
-                msg = self.recv_msg()
+                msg = self.recv_msg(sock)
                 if msg is None:
                     break
                 if self.msg_queue.full():
@@ -898,31 +1041,45 @@ class Client:
                 self.msg_queue.put(msg)
             except Exception:
                 break
-        self.connected = False
-        self.root.after(0, self.update_connection_status)
-        if self.username:
-            self.root.after(0, self._attempt_reconnect)
-        else:
-            try:
-                self.msg_queue.put({'type': 'disconnected'})
-            except:
-                pass
+        if self._connection_is_current(sock, generation):
+            self.root.after(0, self._on_connection_lost, generation, '与服务器的连接已中断')
 
-    def heartbeat_loop(self):
-        while self.connected and self.sock:
+    def heartbeat_loop(self, sock=None, generation=None):
+        if sock is None:
+            sock, generation = self.sock, self._connection_generation
+        while self._connection_is_current(sock, generation) and self.connected:
             try:
                 time.sleep(self.HEARTBEAT_INTERVAL)
-                if not self.send_msg({'type': 'heartbeat'}):
+                if not self._connection_is_current(sock, generation) or not self.connected:
+                    return
+                if not self.send_msg({'type': 'heartbeat'}, sock=sock):
                     break
             except Exception:
                 break
-        if self.connected:
-            self.connected = False
-            self.root.after(0, self.update_connection_status)
+        if self._connection_is_current(sock, generation):
+            self.root.after(0, self._on_connection_lost, generation, '心跳发送失败')
+
+    def _on_connection_lost(self, generation, reason=''):
+        """主线程统一处理断线：只认当前连接代际，静默进入重连。"""
+        if self._closing or generation != self._connection_generation:
+            return
+        if self._reconnect_pending and self._connection_state == 'reconnecting':
+            return
+        self.connected = False
+        if self.sock:
             try:
-                self.msg_queue.put({'type': 'disconnected'})
-            except:
+                self.sock.close()
+            except OSError:
                 pass
+        self._last_reconnect_error = reason
+        if self.username:
+            self._connection_state = 'reconnecting'
+            self._attempt_reconnect()
+        else:
+            self._connection_state = 'disconnected'
+        self.update_connection_status()
+        if self.username:
+            self.append_group_msg(f"⚠️ {reason}，正在尝试自动重连…", system=True)
 
     # ============ GUI消息处理 ============
     def process_queue(self):
@@ -956,9 +1113,9 @@ class Client:
             content = msg.get('content', '')
             is_broadcast = msg.get('is_broadcast', False)
             if is_broadcast:
-                self._append_tagged_msg(f"[系统] {content}", 'broadcast')
+                self._append_tagged_msg(f"[系统] {content}", 'broadcast', when=msg.get('time'))
             else:
-                self._append_tagged_msg(f"[系统] {content}", 'system')
+                self._append_tagged_msg(f"[系统] {content}", 'system', when=msg.get('time'))
             if 'user_list' in msg:
                 with self.users_lock:
                     self.online_users = msg['user_list']
@@ -970,13 +1127,14 @@ class Client:
             sender = msg.get('from', '未知')
             content = msg.get('content', '')
             is_admin = msg.get('is_admin', False)
+            when = msg.get('time')
             if sender == self.username:
-                self._append_tagged_msg(f"[我] {content}", 'self')
+                self._append_tagged_msg(f"[我] {content}", 'self', when=when)
             else:
                 if is_admin:
-                    self._append_tagged_msg(f"[管理员] {content}", 'admin')
+                    self._append_tagged_msg(f"[管理员] {content}", 'admin', when=when)
                 else:
-                    self._append_tagged_msg(f"[{sender}] {content}", 'other')
+                    self._append_tagged_msg(f"[{sender}] {content}", 'other', when=when)
                 self._inc_unread()
                 self.update_window_title()
         elif mtype == 'private_message':
@@ -993,17 +1151,21 @@ class Client:
             self.handle_file_error(msg)
         elif mtype == 'kicked':
             reason = msg.get('reason', '您已被管理员踢出聊天室')
-            messagebox.showwarning("提示", reason)
-            self.on_close()
+            self._return_to_login(reason)
         elif mtype == 'muted':
             self.muted = True
-            self.muted_until = time.time() + msg.get('duration', 0) * 60
-            self._append_tagged_msg(f"[系统] {msg.get('reason', '您已被禁言')}", 'system')
+            self.muted_permanent = bool(msg.get('permanent')) or msg.get('duration', 0) == 0
+            self.muted_until = float('inf') if self.muted_permanent else (
+                time.time() + msg.get('duration', 0) * 60)
+            self._append_tagged_msg(f"[系统] {msg.get('reason', '您已被禁言')}", 'system',
+                                    when=msg.get('time'))
             self.update_window_title()
         elif mtype == 'unmuted':
             self.muted = False
+            self.muted_permanent = False
             self.muted_until = 0
-            self._append_tagged_msg(f"[系统] {msg.get('reason', '您已被解除禁言')}", 'system')
+            self._append_tagged_msg(f"[系统] {msg.get('reason', '您已被解除禁言')}", 'system',
+                                    when=msg.get('time'))
             self.update_window_title()
         elif mtype == 'message_history':
             messages = msg.get('messages', [])
@@ -1011,22 +1173,40 @@ class Client:
                 sender = m.get('from', '未知')
                 content = m.get('content', '')
                 is_admin = m.get('is_admin', False)
-                if is_admin:
-                    self._append_tagged_msg(f"[管理员] {content}", 'admin')
+                when = m.get('time')
+                if sender == self.username:
+                    self._append_tagged_msg(f"[我] {content}", 'self', when=when)
+                elif is_admin:
+                    self._append_tagged_msg(f"[管理员] {content}", 'admin', when=when)
                 else:
-                    self._append_tagged_msg(f"[{sender}] {content}", 'other')
+                    self._append_tagged_msg(f"[{sender}] {content}", 'other', when=when)
         elif mtype == 'disconnected':
-            messagebox.showerror("断开连接", "与服务器连接中断！")
-            self.on_close()
+            self._on_connection_lost(self._connection_generation, '与服务器的连接已中断')
         elif mtype == 'error':
-            messagebox.showerror("❌ 错误", msg.get('reason', '未知错误'))
+            reason = msg.get('reason', '未知错误')
+            with self._uploads_lock:
+                for name, event in list(self._upload_wait.items()):
+                    self._upload_error[name] = reason
+                    event.set()
+            messagebox.showerror("❌ 错误", reason)
         elif mtype == 'shared_file_list':
             with self.shared_files_lock:
                 self.shared_files = msg.get('files', [])
             if self.shared_files_window:
                 self.update_shared_files_list()
         elif mtype == 'upload_accepted':
-            self.append_group_msg(f"📤 服务器已接收上传: {msg.get('filename', '')}", system=True)
+            self.append_group_msg(
+                f"📤 服务器已就绪，正在上传: {msg.get('filename', '')}", system=True)
+            with self._uploads_lock:
+                event = self._upload_wait.get(msg.get('filename', ''))
+                if event:
+                    event.set()
+        elif mtype == 'shared_file_saved':
+            size = msg.get('size', 0)
+            self.append_group_msg(
+                f"✅ 共享文件已保存到服务器: {msg.get('filename', '')} ({format_size(size)})",
+                system=True)
+            self.request_shared_files()
         elif mtype == 'shared_file_data':
             self.handle_shared_file_download(msg)
         elif mtype == '_download_complete':
@@ -1042,13 +1222,20 @@ class Client:
         if not isinstance(content, str):
             content = str(content)
 
+        when = msg.get('time')
+        try:
+            stamp = (datetime.fromtimestamp(float(when)).strftime('%H:%M:%S')
+                     if when else datetime.now().strftime('%H:%M:%S'))
+        except (TypeError, ValueError, OSError, OverflowError):
+            stamp = datetime.now().strftime('%H:%M:%S')
+
         with self.private_messages_lock:
             if sender not in self.private_messages:
                 self.private_messages[sender] = []
             if len(self.private_messages[sender]) >= self.max_private_messages:
                 self.private_messages[sender].pop(0)
             self.private_messages[sender].append({
-                'time': datetime.now().strftime('%H:%M:%S'),
+                'time': stamp,
                 'sender': sender,
                 'content': content
             })
@@ -1071,7 +1258,18 @@ class Client:
                     self.private_windows.pop(sender, None)
 
         if win is not None:
-            win.add_msg(sender, content, from_server=True)
+            win.add_msg(sender, content, from_server=True, timestamp=stamp)
+            focused = False
+            try:
+                widget = self.root.focus_get()
+                focused = (widget is not None and widget.winfo_toplevel() is win.window
+                           and win.window.state() != 'iconic')
+            except Exception:
+                focused = False
+            if not focused:
+                with self.private_unread_lock:
+                    self.private_unread[sender] = self.private_unread.get(sender, 0) + 1
+                self.update_window_title()
             return
 
         with self.private_unread_lock:
@@ -1079,10 +1277,20 @@ class Client:
         self.update_window_title()
 
     # ============ UI辅助方法 ============
-    def _append_tagged_msg(self, text, tag):
+    def _append_tagged_msg(self, text, tag, when=None):
         try:
             self.chat_area.config(state='normal')
-            self.chat_area.insert(tk.END, text + '\n', tag)
+            try:
+                stamp = (datetime.fromtimestamp(float(when)).strftime('%H:%M:%S')
+                         if when else datetime.now().strftime('%H:%M:%S'))
+            except (TypeError, ValueError, OSError, OverflowError):
+                stamp = datetime.now().strftime('%H:%M:%S')
+            line = f"[{stamp}] {text}\n"
+            self.chat_area.insert(tk.END, line, tag)
+            line_count = int(self.chat_area.index('end-1c').split('.')[0])
+            excess = line_count - MAX_CHAT_LINES
+            if excess > 0:
+                self.chat_area.delete('1.0', f'{excess + 50}.0')
             self.chat_area.see(tk.END)
             self.chat_area.config(state='disabled')
         except Exception:
@@ -1096,17 +1304,20 @@ class Client:
         else:
             self._append_tagged_msg(text, 'other')
 
+    def _muted_tip(self) -> str:
+        if getattr(self, 'muted_permanent', False):
+            return "您当前处于永久禁言状态，请联系管理员解除"
+        remaining = max(0, int((self.muted_until - time.time()) // 60))
+        return (f"您当前处于禁言状态，剩余 {remaining} 分钟"
+                if remaining > 0 else "您当前处于禁言状态")
+
     def send_public(self, event=None):
         if not self.connected:
-            messagebox.showwarning("提示", "未连接到服务器")
+            messagebox.showwarning("提示", "当前未连接到服务器，重连中请稍候")
             return "break"
 
         if self.muted:
-            remaining = max(0, int((self.muted_until - time.time()) // 60))
-            if remaining > 0:
-                messagebox.showwarning("禁言中", f"您当前处于禁言状态，剩余 {remaining} 分钟")
-            else:
-                messagebox.showwarning("禁言中", "您当前处于禁言状态")
+            messagebox.showwarning("禁言中", self._muted_tip())
             return "break"
 
         txt = self.input_text.get('1.0', tk.END).strip()
@@ -1137,6 +1348,9 @@ class Client:
 
     # ============ 发送文件 ============
     def send_file_to_selected(self):
+        if not self.connected:
+            messagebox.showwarning("提示", "当前未连接到服务器，请等待重连完成")
+            return
         sel = self.user_listbox.curselection()
         if not sel:
             messagebox.showinfo("提示", "请先在在线用户列表中选择接收文件的用户")
@@ -1173,37 +1387,154 @@ class Client:
                     del self.file_transfers[tid]
             messagebox.showerror("发送失败", "文件请求发送失败")
 
+    def _cancel_reconnect_timer(self):
+        if self._reconnect_after_id is not None:
+            try:
+                self.root.after_cancel(self._reconnect_after_id)
+            except Exception:
+                pass
+            self._reconnect_after_id = None
+        self._reconnect_pending = False
+
+    def _close_current_socket(self):
+        with self.send_lock:
+            sock = self.sock
+            self.sock = None
+            self._connection_generation += 1
+        if sock:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+
     def _attempt_reconnect(self):
-        """尝试重新连接（静默重连，失败后给出提示）"""
-        if not self.connected and self.username:
-            self.reconnect_attempts += 1
-            if self.reconnect_attempts <= self.max_reconnect_attempts:
-                delay = min(self.reconnect_delay * (2 ** (self.reconnect_attempts - 1)), 60)
-                self.append_group_msg(f"尝试重新连接 ({self.reconnect_attempts}/{self.max_reconnect_attempts})...",
-                                      system=True)
-                self.root.after(int(delay * 1000), self._do_reconnect)
-            else:
-                self.append_group_msg("重连失败，请手动重新登录。", system=True)
-                self.username = None
+        """安排下一次静默重连（主线程调用，避免重复排队）。"""
+        if self._closing or self.connected or not self.username or self._reconnect_pending:
+            return
+        if self.reconnect_attempts >= self.max_reconnect_attempts:
+            self._connection_state = 'disconnected'
+            self._last_reconnect_error = '自动重连已达上限，请点击“重连”重试'
+            self.append_group_msg("❌ 自动重连失败，请检查网络或服务器后点击“重连”。", system=True)
+            self.update_connection_status()
+            return
+        self.reconnect_attempts += 1
+        delay = min(self.reconnect_delay * (2 ** (self.reconnect_attempts - 1)), 60)
+        self._reconnect_pending = True
+        self._connection_state = 'reconnecting'
+        self.append_group_msg(
+            f"🔄 第 {self.reconnect_attempts}/{self.max_reconnect_attempts} 次重连将在 {delay} 秒后开始…",
+            system=True)
+        self.update_connection_status()
+        self._reconnect_after_id = self.root.after(int(delay * 1000), self._do_reconnect)
 
     def _do_reconnect(self):
-        """执行重连（静默模式，不弹出错误对话框）"""
-        if not self.connected:
-            self._login_silent(attempt_reconnect=True)
+        """执行一次静默重连（由定时器驱动）。"""
+        self._reconnect_after_id = None
+        self._reconnect_pending = False
+        if self._closing or self.connected or not self.username:
+            return
+        if not self._login_silent(attempt_reconnect=True):
+            self._attempt_reconnect()
+
+    def manual_reconnect(self):
+        """用户点击“重连”时立即重试，并重新开启退避计数。"""
+        if self.connected or self._closing:
+            return
+        if not self.username:
+            messagebox.showinfo("提示", "请先在登录页填写用户名并登录")
+            return
+        self._cancel_reconnect_timer()
+        self._close_current_socket()
+        self.reconnect_attempts = 0
+        self._last_reconnect_error = ''
+        self._connection_state = 'reconnecting'
+        self.update_connection_status()
+        self._do_reconnect()
+
+    def disconnect_current(self):
+        """主动断开并回到登录页（不退出程序）。"""
+        if not self.connected and not self.username:
+            return
+        if not messagebox.askyesno("断开连接", "确定要断开当前连接并返回登录页吗？"):
+            return
+        self._return_to_login("已断开与服务器的连接")
+
+    def _return_to_login(self, reason=''):
+        """结束当前会话，关闭私聊/共享窗口并返回登录页。"""
+        self._cancel_reconnect_timer()
+        self._close_current_socket()
+        self.connected = False
+        self.username = None
+        self._connection_state = 'disconnected'
+        self._last_reconnect_error = ''
+        self.reconnect_attempts = 0
+        self.muted = False
+        self.muted_permanent = False
+        self.muted_until = 0
+        self.reply_to = None
+        with self.unread_lock:
+            self.unread_count = 0
+        with self.private_unread_lock:
+            self.private_unread.clear()
+        with self.users_lock:
+            self.online_users = []
+        with self.private_windows_lock:
+            entries = list(self.private_windows.values())
+            self.private_windows.clear()
+        for entry in entries:
+            try:
+                entry.window.destroy()
+            except Exception:
+                pass
+        if self.shared_files_window:
+            try:
+                self.shared_files_window.destroy()
+            except Exception:
+                pass
+            self.shared_files_window = None
+        for fname in list(self._shared_download.keys()):
+            self._abort_shared_download(fname)
+        with self.pending_downloads_lock:
+            self.pending_shared_downloads.clear()
+        with self._uploads_lock:
+            for name, event in list(self._upload_wait.items()):
+                self._upload_error[name] = '连接已断开，上传已取消'
+                event.set()
+            self._upload_wait.clear()
+            self._active_uploads.clear()
+        try:
+            self.chat_frame.pack_forget()
+            self.login_frame.pack(fill='both', expand=True)
+            self.update_connection_status()
+            self.root.title(f"pychat v{APP_VERSION}")
+        except tk.TclError:
+            pass
+        if reason:
+            messagebox.showinfo("连接已结束", reason, parent=self.root)
 
     def _login_silent(self, attempt_reconnect=False):
         """静默登录/重连，失败时不弹窗；返回是否成功"""
+        if self._closing:
+            return False
         uname = self.username if attempt_reconnect else self.name_entry.get().strip()
         server_ip = self.ip_entry.get().strip()
         if not uname or not server_ip:
             return False
-
-        # 本地先做与服务端一致的校验，避免无谓的连接往返
         ok, reason = self._validate_username(uname)
         if not ok:
             self.append_group_msg(f"用户名无效：{reason}", system=True)
             return False
+        host, port = self._parse_server_address(server_ip)
+        if not host:
+            return False
+        self.server_port = port
 
+        sock = None
+        generation = None
         try:
             mode = self.ip_mode_var.get()
             if mode == "ipv6":
@@ -1211,15 +1542,28 @@ class Client:
             elif mode == "ipv4":
                 family = socket.AF_INET
             else:
-                family = socket.AF_INET6 if self._is_ipv6(server_ip) else socket.AF_INET
+                family = socket.AF_INET6 if self._is_ipv6(host) else socket.AF_INET
 
-            self.sock = socket.socket(family, socket.SOCK_STREAM)
-            self.sock.settimeout(5)
-            self.sock.connect((server_ip, SERVER_PORT))
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            sock.settimeout(5)
+            sock.connect((host, port))
+
+            # 先关闭遗留连接，再发布新 socket 和新的连接代际。
+            old_sock = self.sock
+            with self.send_lock:
+                self.sock = sock
+                self._connection_generation += 1
+                generation = self._connection_generation
+            self._connection_state = 'connecting'
+            self.connected = False
+            if old_sock and old_sock is not sock:
+                try:
+                    old_sock.close()
+                except Exception:
+                    pass
 
             mac = self._get_local_mac()
             hw_fingerprint = self._get_hardware_fingerprint()
-
             self.send_msg({
                 'type': 'login',
                 'username': uname,
@@ -1227,48 +1571,65 @@ class Client:
                 'mac': mac,
                 'hardware_fingerprint': hw_fingerprint,
                 'hardware_info': self._get_hardware_ids()
-            })
-            resp = self.recv_msg()
+            }, sock=sock)
+            resp = self.recv_msg(sock)
 
             if resp and resp.get('type') == 'login_success':
                 self.username = uname
                 self.connected = True
+                self._connection_state = 'connected'
+                self._last_reconnect_error = ''
                 self.reconnect_attempts = 0
+                self._cancel_reconnect_timer()
                 if 'device_id' in resp:
                     self.device_id = resp['device_id']
                     try:
                         with open('client_device_id.txt', 'w') as f:
                             f.write(self.device_id)
-                    except:
+                    except Exception:
                         pass
                 if not attempt_reconnect:
                     self.login_frame.pack_forget()
                     self.chat_frame.pack(fill='both', expand=True)
-                threading.Thread(target=self.receive_loop, daemon=True).start()
-                threading.Thread(target=self.heartbeat_loop, daemon=True).start()
-                self.append_group_msg(f"🎉 欢迎 {self.username} 进入聊天室！", system=True)
+                threading.Thread(target=self.receive_loop, args=(sock, generation),
+                                 daemon=True).start()
+                threading.Thread(target=self.heartbeat_loop, args=(sock, generation),
+                                 daemon=True).start()
+                self.append_group_msg(
+                    f"🎉 欢迎 {self.username} 进入聊天室！" if not attempt_reconnect
+                    else f"✅ 已重新连接到服务器（{host}:{port}）", system=True)
                 self.request_shared_files()
                 self.update_window_title()
                 self.update_connection_status()
                 return True
-            else:
-                reason = resp.get('reason', '登录失败') if resp else '服务器无响应'
-                self.append_group_msg(f"登录失败: {reason}", system=True)
-                if self.sock:
-                    try:
-                        self.sock.close()
-                    except:
-                        pass
+            reason = resp.get('reason', '登录失败') if resp else '服务器无响应'
+            self.append_group_msg(f"登录失败: {reason}", system=True)
+            self._last_reconnect_error = str(reason)
+            with self.send_lock:
+                if self.sock is sock:
                     self.sock = None
-                return False
+            try:
+                sock.close()
+            except Exception:
+                pass
+            self.connected = False
+            self._connection_state = 'reconnecting' if attempt_reconnect else 'disconnected'
+            self.update_connection_status()
+            return False
         except Exception as e:
-            if self.sock:
+            if sock:
                 try:
-                    self.sock.close()
-                except:
+                    sock.close()
+                except Exception:
                     pass
-                self.sock = None
-            self.append_group_msg(f"连接失败: {str(e)}", system=True)
+            with self.send_lock:
+                if self.sock is sock:
+                    self.sock = None
+            self.connected = False
+            self._last_reconnect_error = str(e)
+            self._connection_state = 'reconnecting' if attempt_reconnect else 'disconnected'
+            self.append_group_msg(f"连接失败: {e}", system=True)
+            self.update_connection_status()
             return False
 
 
@@ -1282,9 +1643,10 @@ class Client:
             self.shared_files_window.lift()
             return
         window = tk.Toplevel(self.root)
+        apply_theme(window)
         window.title("📁 共享文件")
-        window.geometry("550x450")
-        window.minsize(450, 350)
+        window.geometry("600x480")
+        window.minsize(480, 360)
         window.grid_rowconfigure(0, weight=0)
         window.grid_rowconfigure(1, weight=1)
         window.grid_rowconfigure(2, weight=0)
@@ -1296,10 +1658,9 @@ class Client:
         title_frame.grid_columnconfigure(1, weight=0)
         title_frame.grid_columnconfigure(2, weight=0)
         tk.Label(title_frame, text="📁 共享文件", font=("Microsoft YaHei", 12, "bold")).grid(row=0, column=0, sticky='w')
-        tk.Button(title_frame, text="🔄 刷新", command=self.request_shared_files,
-                  font=("Microsoft YaHei", 9)).grid(row=0, column=1, padx=5)
-        tk.Button(title_frame, text="📤 上传文件", command=self.upload_shared_file,
-                  font=("Microsoft YaHei", 9), bg="#4CAF50", fg="white").grid(row=0, column=2, padx=5)
+        button(title_frame, "🔄 刷新", self.request_shared_files).grid(row=0, column=1, padx=4)
+        button(title_frame, "📤 上传文件", self.upload_shared_file,
+               kind="Success").grid(row=0, column=2, padx=4)
 
         list_frame = tk.Frame(window)
         list_frame.grid(row=1, column=0, sticky='nsew', padx=10, pady=5)
@@ -1308,9 +1669,10 @@ class Client:
         columns = ('文件名', '大小')
         self.file_tree = ttk.Treeview(list_frame, columns=columns, show='headings', height=15)
         self.file_tree.heading('文件名', text='文件名')
-        self.file_tree.heading('大小', text='大小 (字节)')
-        self.file_tree.column('文件名', width=350)
+        self.file_tree.heading('大小', text='大小')
+        self.file_tree.column('文件名', width=380)
         self.file_tree.column('大小', width=120)
+        self.file_tree.bind('<Double-Button-1>', lambda e: self.download_selected_file())
         self.file_tree.grid(row=0, column=0, sticky='nsew')
         scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.file_tree.yview)
         self.file_tree.configure(yscrollcommand=scrollbar.set)
@@ -1321,12 +1683,15 @@ class Client:
         btn_frame.grid_columnconfigure(0, weight=1)
         btn_frame.grid_columnconfigure(1, weight=1)
         btn_frame.grid_columnconfigure(2, weight=1)
-        tk.Button(btn_frame, text="📥 下载选中", command=self.download_selected_file,
-                  font=("Microsoft YaHei", 9), bg="#2196F3", fg="white").grid(row=0, column=0, padx=5, sticky='ew')
-        tk.Button(btn_frame, text="📤 上传文件", command=self.upload_shared_file,
-                  font=("Microsoft YaHei", 9), bg="#4CAF50", fg="white").grid(row=0, column=1, padx=5, sticky='ew')
-        tk.Button(btn_frame, text="关闭", command=window.destroy,
-                  font=("Microsoft YaHei", 9)).grid(row=0, column=2, padx=5, sticky='ew')
+        button(btn_frame, "📥 下载选中", self.download_selected_file,
+               kind="Primary").grid(row=0, column=0, padx=4, sticky='ew')
+        button(btn_frame, "📤 上传文件", self.upload_shared_file,
+               kind="Success").grid(row=0, column=1, padx=4, sticky='ew')
+        button(btn_frame, "关闭", self.close_shared_files_window).grid(
+            row=0, column=2, padx=4, sticky='ew')
+        self.shared_status_label = tk.Label(window, text="双击文件可直接下载；同一文件请勿重复请求。",
+                                            font=("Microsoft YaHei", 9), fg=COLORS["muted"])
+        self.shared_status_label.grid(row=3, column=0, pady=(0, 8))
 
         self.shared_files_window = window
         window.protocol("WM_DELETE_WINDOW", self.close_shared_files_window)
@@ -1350,12 +1715,15 @@ class Client:
                         if isinstance(finfo, dict):
                             name = finfo.get('name', '')
                             size = finfo.get('size', 0)
-                            size_str = f"{size} 字节" if size else "未知"
+                            size_str = format_size(size) if size else "未知"
                         else:
                             name = finfo
                             size_str = "未知"
                         self.file_tree.insert('', 'end', values=(name, size_str))
-            except:
+                if getattr(self, 'shared_status_label', None):
+                    self.shared_status_label.config(
+                        text=f"共 {len(self.shared_files)} 个共享文件 · 双击可直接下载")
+            except Exception:
                 pass
 
     def upload_shared_file(self):
@@ -1382,57 +1750,93 @@ class Client:
                 f"{self.MAX_SHARED_FILE_SIZE // (1024 * 1024)}MB"
             )
             return
-        if not messagebox.askyesno("确认上传",
-                                   f"将上传文件到服务器共享：\n文件名：{fname}\n大小：{fsize / 1024:.2f}KB\n\n确定继续吗？"):
+        with self._uploads_lock:
+            if fname in self._active_uploads:
+                messagebox.showinfo("提示", f"文件 {fname} 正在上传，请等待完成")
+                return
+            self._active_uploads.add(fname)
+        if not messagebox.askyesno(
+                "确认上传",
+                f"将上传文件到服务器共享：\n文件名：{fname}\n大小：{format_size(fsize)}\n\n确定继续吗？"):
+            with self._uploads_lock:
+                self._active_uploads.discard(fname)
             return
         # 分块上传放到后台线程，避免大文件卡死界面
         threading.Thread(target=self._upload_shared_file_worker,
                          args=(path, fname, fsize), daemon=True).start()
 
     def _upload_shared_file_worker(self, path, fname, fsize):
-        """后台线程分块上传共享文件"""
-        if not self.send_msg({
-            'type': 'upload_shared_file_start',
-            'filename': fname,
-            'total_size': fsize
-        }):
-            self._ui_msg("上传失败", "上传请求发送失败")
-            return
-
-        sent = 0
-        index = 0
-        hasher = hashlib.sha256()
+        """后台线程分块上传共享文件（等待服务器确认后再发送分块）。"""
+        generation = self._connection_generation
+        event = threading.Event()
+        with self._uploads_lock:
+            self._upload_wait[fname] = event
+            self._upload_error.pop(fname, None)
         try:
-            with open(path, 'rb') as f:
-                while True:
-                    chunk = f.read(self.FILE_CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    hasher.update(chunk)
-                    if not self.send_msg({
-                        'type': 'upload_shared_file_chunk',
-                        'filename': fname,
-                        'index': index,
-                        'data': base64.b64encode(chunk).decode('ascii')
-                    }):
-                        self._ui_msg("上传失败", "网络中断，上传已中止")
-                        self.send_msg({'type': 'upload_shared_file_end', 'filename': fname, 'abort': True})
-                        return
-                    sent += len(chunk)
-                    index += 1
-        except OSError as e:
-            self._ui_msg("上传失败", f"读取文件失败: {e}")
-            return
+            if not self.send_msg({
+                'type': 'upload_shared_file_start',
+                'filename': fname,
+                'total_size': fsize
+            }):
+                self._ui_msg("上传失败", "上传请求发送失败")
+                return
+            if not event.wait(8.0):
+                self._ui_msg("上传失败", "服务器未确认上传请求，已取消")
+                self.send_msg({'type': 'upload_shared_file_end', 'filename': fname, 'abort': True})
+                return
+            with self._uploads_lock:
+                error = self._upload_error.pop(fname, None)
+            if error or self._connection_generation != generation or self._closing:
+                self._ui_msg("上传失败", error or "连接已断开，上传已取消")
+                return
 
-        if sent != fsize:
-            self._ui_msg("上传失败", f"文件读取不完整（{sent}/{fsize} 字节）")
-            return
+            sent = 0
+            index = 0
+            last_percent = -1
+            hasher = hashlib.sha256()
+            try:
+                with open(path, 'rb') as f:
+                    while True:
+                        chunk = f.read(self.FILE_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        if self._connection_generation != generation or self._closing:
+                            self._ui_msg("上传失败", "连接已断开，上传已取消")
+                            return
+                        hasher.update(chunk)
+                        if not self.send_msg({
+                            'type': 'upload_shared_file_chunk',
+                            'filename': fname,
+                            'index': index,
+                            'data': base64.b64encode(chunk).decode('ascii')
+                        }):
+                            self._ui_msg("上传失败", "网络中断，上传已中止")
+                            self.send_msg({
+                                'type': 'upload_shared_file_end', 'filename': fname, 'abort': True})
+                            return
+                        sent += len(chunk)
+                        index += 1
+                        if fsize:
+                            percent = int(sent * 100 / fsize)
+                            if percent // 20 > last_percent // 20:
+                                last_percent = percent
+                                self._ui_msg(None, f"📤 正在上传 {fname}: {min(percent, 100)}%")
+            except OSError as e:
+                self._ui_msg("上传失败", f"读取文件失败: {e}")
+                self.send_msg({'type': 'upload_shared_file_end', 'filename': fname, 'abort': True})
+                return
 
-        if self.send_msg({'type': 'upload_shared_file_end', 'filename': fname,
-                          'total_size': fsize, 'sha256': hasher.hexdigest()}):
-            self._ui_msg(None, f"📤 共享文件上传完成: {fname} ({fsize} 字节)")
-        else:
-            self._ui_msg("上传失败", "上传结束包发送失败")
+            if sent != fsize:
+                self._ui_msg("上传失败", f"文件读取不完整（{sent}/{fsize} 字节）")
+                return
+            if not self.send_msg({'type': 'upload_shared_file_end', 'filename': fname,
+                                  'total_size': fsize, 'sha256': hasher.hexdigest()}):
+                self._ui_msg("上传失败", "上传结束包发送失败")
+        finally:
+            with self._uploads_lock:
+                self._upload_wait.pop(fname, None)
+                self._upload_error.pop(fname, None)
+                self._active_uploads.discard(fname)
 
     def download_selected_file(self):
         if not hasattr(self, 'file_tree') or not self.file_tree:
@@ -1446,11 +1850,22 @@ class Client:
         save_path = filedialog.asksaveasfilename(title="保存文件", initialfile=fname)
         if not save_path:
             return
-        # 以文件名为键登记保存路径，服务端分块下发时直接复用，不再二次弹窗
+        # 同名文件已有待处理/进行中的下载时直接拒绝，避免分块交错。
         with self.pending_downloads_lock:
+            if fname in self.pending_shared_downloads:
+                messagebox.showinfo("提示", f"文件 {fname} 已发起下载，请等待完成")
+                return
+            if fname in self._shared_download:
+                messagebox.showinfo("提示", f"文件 {fname} 正在下载中")
+                return
             self.pending_shared_downloads[fname] = save_path
         if self.send_msg({'type': 'download_shared_file', 'filename': fname}):
             self.append_group_msg(f"📥 正在下载文件: {fname}...", system=True)
+            if getattr(self, 'shared_status_label', None):
+                try:
+                    self.shared_status_label.config(text=f"正在下载 {fname}…")
+                except tk.TclError:
+                    pass
         else:
             with self.pending_downloads_lock:
                 self.pending_shared_downloads.pop(fname, None)
@@ -1749,6 +2164,7 @@ class Client:
             fname = info.get('name', '')
             hasher = hashlib.sha256()
         try:
+            last_percent = -1
             with open(path, 'rb') as f:
                 idx = 0
                 while True:
@@ -1765,19 +2181,22 @@ class Client:
                     if not success:
                         raise Exception("发送分片失败，网络连接中断")
                     idx += 1
-                    if idx % 10 == 0:
-                        progress = (idx / total_chunks) * 100
-                        self.append_group_msg(f"📤 [文件] 发送进度: {progress:.1f}%", system=True)
+                    if total_chunks:
+                        percent = int(idx * 100 / total_chunks)
+                        if percent // 20 > last_percent // 20:
+                            last_percent = percent
+                            self._ui_msg(None, f"📤 [文件] {fname} 发送进度: {min(percent, 100)}%")
                     if idx % 5 == 0:
                         time.sleep(0.01)
-                self.send_msg({
+                if not self.send_msg({
                     'type': 'file_end', 'to': target, 'transfer_id': tid,
                     'total_chunks': idx, 'sha256': hasher.hexdigest(),
                     'from': self.username
-                })
-                self.append_group_msg(f"✅ [文件] {fname} 发送完成！({idx}个分片)", system=True)
+                }):
+                    raise Exception("文件结束包发送失败")
+                self._ui_msg(None, f"✅ [文件] {fname} 发送完成！({idx}个分片)")
         except Exception as e:
-            self.append_group_msg(f"❌ [文件] 发送失败：{str(e)}", system=True)
+            self._ui_msg(None, f"❌ [文件] 发送失败：{str(e)}")
             # 通知接收端中止，避免对方一直等一个永远不会到的 file_end
             self.send_msg({
                 'type': 'file_error', 'to': target, 'transfer_id': tid,
@@ -1928,8 +2347,12 @@ class Client:
 
     # ============ 关闭 ============
     def on_close(self):
+        self._closing = True
+        self._cancel_reconnect_timer()
         self.connected = False
         self.username = None  # 阻止退出期间触发重连
+        self._connection_state = 'disconnected'
+        self._close_current_socket()
         self._save_draft()
 
         # 关闭所有私聊窗口
@@ -1969,20 +2392,6 @@ class Client:
             self._abort_shared_download(fname)
         with self.pending_downloads_lock:
             self.pending_shared_downloads.clear()
-
-        # 关闭 socket（获取 send_lock 防止与 send_msg 竞态）
-        with self.send_lock:
-            sock = self.sock
-            self.sock = None
-        if sock:
-            try:
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except Exception:
-                    pass
-                sock.close()
-            except Exception:
-                pass
 
         self.root.destroy()
 
@@ -2080,8 +2489,8 @@ class PrivateChatWindow:
         except:
             pass
 
-    def add_msg(self, sender, text, from_server=False):
-        timestamp = datetime.now().strftime('%H:%M:%S')
+    def add_msg(self, sender, text, from_server=False, timestamp=None):
+        timestamp = timestamp or datetime.now().strftime('%H:%M:%S')
         with self.client.private_messages_lock:
             if self.target not in self.client.private_messages:
                 self.client.private_messages[self.target] = []
@@ -2109,11 +2518,7 @@ class PrivateChatWindow:
             return "break"
 
         if self.client.muted:
-            remaining = max(0, int((self.client.muted_until - time.time()) // 60))
-            if remaining > 0:
-                messagebox.showwarning("禁言中", f"您当前处于禁言状态，剩余 {remaining} 分钟")
-            else:
-                messagebox.showwarning("禁言中", "您当前处于禁言状态")
+            messagebox.showwarning("禁言中", self.client._muted_tip())
             return "break"
 
         txt = self.input.get('1.0', tk.END).strip()

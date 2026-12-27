@@ -133,8 +133,11 @@ class Peer:
 root = tk.Tk(); root.withdraw()
 client = cli.Client(root)
 STATE = {}
-SRC = os.path.join(BASE, "_c_up.bin")
-DST = os.path.join(BASE, "_c_dl.bin")
+TAG = str(int(time.time()))[-6:]
+CLIENT_NAME = f"guic{TAG}"
+PEER_NAME = f"peer{TAG}"
+SRC = os.path.join(BASE, f"_c_up_{TAG}.bin")
+DST = os.path.join(BASE, f"_c_dl_{TAG}.bin")
 PAYLOAD = os.urandom(650 * 1024 + 777)
 with open(SRC, "wb") as f: f.write(PAYLOAD)
 
@@ -149,27 +152,29 @@ def wait_until(fn, timeout=25, interval=0.05):
 
 def body():
     print("\n[1] 登录")
-    client.name_entry.delete(0, tk.END); client.name_entry.insert(0, "guic")
+    client.name_entry.delete(0, tk.END); client.name_entry.insert(0, CLIENT_NAME)
     client.ip_entry.delete(0, tk.END); client.ip_entry.insert(0, "127.0.0.1")
     client.login()
     check("已连接", client.connected is True)
     check("无错误弹窗", not DLG["errors"], str(DLG["errors"]))
 
-    peer = Peer("peer"); STATE["peer"] = peer
+    peer = Peer(PEER_NAME); STATE["peer"] = peer
     check("对端上线", peer.login() is not None)
     time.sleep(0.6)
 
     print("\n[2] 收发消息")
-    peer.send({"type": "public_message", "content": "hello-gui"})
-    check("显示对端消息", wait_until(lambda: "hello-gui" in client.chat_area.get("1.0", tk.END)))
+    hello = f"hello-{TAG}"
+    reply = f"hi-{TAG}"
+    peer.send({"type": "public_message", "content": hello})
+    check("显示对端消息", wait_until(lambda: hello in client.chat_area.get("1.0", tk.END)))
     peer.drain()
-    client.input_text.insert("1.0", "hi-peer")
+    client.input_text.insert("1.0", reply)
     client.send_public()
-    m = peer.wait_content("public_message", "hi-peer", 5)
-    check("对端收到本端消息", m is not None and m.get("content") == "hi-peer",
+    m = peer.wait_content("public_message", reply, 5)
+    check("对端收到本端消息", m is not None and m.get("content") == reply,
           str(m))
     check("本端也收到自己的广播回显", wait_until(
-        lambda: "hi-peer" in client.chat_area.get("1.0", tk.END)))
+        lambda: reply in client.chat_area.get("1.0", tk.END)))
 
     print("\n[3] 分块上传 + 哈希校验")
     DLG["open"] = SRC; DLG["yesno"] = True
@@ -196,7 +201,18 @@ def body():
     if kids:
         client.file_tree.selection_set(kids[0])
         client.download_selected_file()
-        check("下载完成", wait_until(lambda: os.path.exists(DST), 30))
+
+        def download_done():
+            if not os.path.exists(DST):
+                return False
+            if name in client.pending_shared_downloads or name in client._shared_download:
+                return False
+            try:
+                return os.path.getsize(DST) == len(PAYLOAD)
+            except OSError:
+                return False
+
+        check("下载完成", wait_until(download_done, 30))
         if os.path.exists(DST):
             check("下载内容一致（哈希已通过校验）", hashlib.sha256(open(DST, "rb").read()).hexdigest()
                   == hashlib.sha256(PAYLOAD).hexdigest())
@@ -207,26 +223,51 @@ def body():
     check("检测到断线", wait_until(lambda: not client.connected, 12))
     check("自动重连成功", wait_until(lambda: client.connected, 30))
     check("重连期间无错误弹窗", not DLG["errors"], str(DLG["errors"]))
+    time.sleep(5.5)  # 等旧心跳线程从 sleep 中退出
+
+    def live_threads(name):
+        count = 0
+        for thread in threading.enumerate():
+            target = getattr(thread, "_target", None)
+            if (getattr(target, "__self__", None) is client
+                    and getattr(target, "__name__", "") == name and thread.is_alive()):
+                count += 1
+        return count
+
+    check("重连后心跳线程不累积", live_threads("heartbeat_loop") == 1,
+          f"alive={live_threads('heartbeat_loop')}")
+    check("重连后读线程不累积", live_threads("receive_loop") == 1,
+          f"alive={live_threads('receive_loop')}")
 
     print("\n[6] 私聊窗口与锁顺序")
-    client.open_private_chat_by_name("peer")
-    check("私聊窗口已创建", wait_until(lambda: "peer" in client.private_windows, 5))
-    check("创建后无未读", client.private_unread.get("peer", 0) == 0)
+    client.open_private_chat_by_name(PEER_NAME)
+    check("私聊窗口已创建", wait_until(lambda: PEER_NAME in client.private_windows, 5))
+    check("创建后无未读", client.private_unread.get(PEER_NAME, 0) == 0)
     peer.drain()
-    # 服务端的私聊是「发送方 → to」，所以 Peer 要发给客户端用户名 "guic"
-    peer.send({"type": "private_message", "to": "guic", "content": "psst"})
+    secret = f"psst-{TAG}"
+    # 服务端的私聊是「发送方 → to」，所以 Peer 要发给客户端用户名
+    peer.send({"type": "private_message", "to": CLIENT_NAME, "content": secret})
     # 私聊消息应进入私聊窗口的 chat_box
     def priv_shown():
-        w = client.private_windows.get("peer")
+        w = client.private_windows.get(PEER_NAME)
         if not w: return False
-        try: return "psst" in w.chat_box.get("1.0", tk.END)
+        try: return secret in w.chat_box.get("1.0", tk.END)
         except Exception: return False
     check("私聊消息已投递到私聊窗口", wait_until(priv_shown, 8))
     check("私聊历史已记录", wait_until(
-        lambda: any(m.get("content") == "psst" for m in client.private_messages.get("peer", [])), 5))
+        lambda: any(m.get("content") == secret
+                    for m in client.private_messages.get(PEER_NAME, [])), 5))
     # 关闭窗口应无死锁
     check("关闭窗口无死锁", wait_until(
-        lambda: (client.private_windows.pop("peer").close_win() or True), 5))
+        lambda: (client.private_windows.pop(PEER_NAME).close_win() or True), 5))
+
+    print("\n[7] 被踢出返回登录页而不是退出程序")
+    client.msg_queue.put({"type": "kicked", "reason": "测试踢出"})
+    check("被踢出后回到登录页", wait_until(
+        lambda: client.login_frame.winfo_manager() == 'pack'
+        and client.chat_frame.winfo_manager() == '', 8))
+    check("被踢出后客户端仍存活", bool(root.winfo_exists()))
+    check("被踢出后状态为未连接", client.connected is False and client.username is None)
 
 
 def run():
